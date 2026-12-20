@@ -5,6 +5,7 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().default(4000),
   FRONTEND_URL: z.string().default('http://localhost:3000'),
+  ALLOWED_ORIGINS: z.string().optional(),
   JWT_SECRET: z.string().default('shilpsetu-default-jwt-secret-key-development'),
 
   // Database
@@ -50,6 +51,31 @@ const envSchema = z.object({
   // Admin bootstrap (Component 5)
   ADMIN_PHONE: z.string().optional(),
   ADMIN_PASSWORD: z.string().optional(),
+}).superRefine((data, ctx) => {
+  if (data.NODE_ENV === 'production') {
+    if (
+      !data.JWT_SECRET ||
+      data.JWT_SECRET === 'shilpsetu-default-jwt-secret-key-development' ||
+      data.JWT_SECRET.length < 32
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['JWT_SECRET'],
+        message: 'JWT_SECRET must be set to a strong secret (>= 32 chars) in production',
+      });
+    }
+    if (
+      !data.TOKEN_ENCRYPTION_KEY ||
+      data.TOKEN_ENCRYPTION_KEY === 'shilpsetu-dev-encryption-key-change-me' ||
+      data.TOKEN_ENCRYPTION_KEY.length < 32
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['TOKEN_ENCRYPTION_KEY'],
+        message: 'TOKEN_ENCRYPTION_KEY must be set to a strong secret (>= 32 chars) in production',
+      });
+    }
+  }
 });
 
 const parsed = envSchema.safeParse(process.env);

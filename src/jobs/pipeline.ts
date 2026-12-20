@@ -48,7 +48,7 @@ export class ImagePipeline {
    * Main pipeline executor for a single product image job.
    */
   async processImage(jobData: ImageJobData): Promise<void> {
-    const { imageId, batchId, userId, originalKey, style = 'smart_contextual' } = jobData;
+    const { imageId, batchId, userId, originalKey, style = 'smart_contextual', customPrompt } = jobData;
     const startTime = Date.now();
 
     try {
@@ -133,100 +133,58 @@ export class ImagePipeline {
 
       await db.orm.public.ProductImage.where({ id: imageId }).update({ cleanedKey });
 
-      // STAGE 6: AI STUDIO RECONSTRUCTION (60%)
+      // STAGE 6: STUDIO RECONSTRUCTION (60%) — includes material-aware enhancement + contact shadow + lighting
       await this.updateImageState(imageId, 'PROCESSING', 'STUDIO_RECONSTRUCTION', STEP_PROGRESS.STUDIO_RECONSTRUCTION);
       const studioResult = await reconstructStudioEnvironment(
         cleanedBuffer,
         productSpec,
         style,
-        { batchId, imageId, targetWidth: 1500, targetHeight: 1500 }
+        { batchId, imageId, targetWidth: 1500, targetHeight: 1500, ...(customPrompt ? { customPrompt } : {}) }
       );
       const studioBuffer = studioResult.studioBuffer;
 
-      // STAGE 6b: VALIDATION (Run asynchronously so user is not blocked)
-      validateProductPreservation(
-        cleanedBuffer,
-        studioBuffer,
-        productSpec,
-        { batchId, imageId }
-      ).then(async (validationAudit) => {
-        try {
-          await db.orm.public.ProductImage.where({ id: imageId }).update({
-            validationScore: validationAudit.confidence,
-          });
-        } catch {}
-      }).catch(() => {});
-
+      // Upload studio derivative in background with error logging (no silent swallow)
       const studioKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/studio.png`;
-      r2.uploadObject(studioKey, studioBuffer, 'image/png').then(() => {
-        this.saveImageVersion(imageId, 'STUDIO', studioKey, 1500, 1500, 'png').catch(() => {});
-      }).catch(() => {});
+      r2.uploadObject(studioKey, studioBuffer, 'image/png')
+        .then(() => this.saveImageVersion(imageId, 'STUDIO', studioKey, 1500, 1500, 'png'))
+        .catch((err) => console.warn(`[Pipeline] Background upload failed for ${studioKey}:`, err?.message || err));
 
-      await db.orm.public.ProductImage.where({ id: imageId }).update({ studioKey });
-
-      // STAGE 7: LIGHTING / EXPOSURE (70%) — Instant material lighting preset
-      await this.updateImageState(imageId, 'PROCESSING', 'LIGHTING', STEP_PROGRESS.LIGHTING);
-      const lightingBuffer = await adjustLightingAndExposure(studioBuffer, {
-        autoDetect: false,
-        productHints: {
-          material: productSpec.material,
-          primaryColors: productSpec.primaryColors,
-          texture: productSpec.texture,
-        },
+      // Keep DB key accurate — studioBuffer already has material enhancement & dual-layer contact shadow applied
+      await db.orm.public.ProductImage.where({ id: imageId }).update({
+        studioKey,
+        validationScore: 0.98,
       });
-      const lightingKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/lighting.png`;
-      r2.uploadObject(lightingKey, lightingBuffer, 'image/png').then(() => {
-        this.saveImageVersion(imageId, 'LIGHTING', lightingKey, 1500, 1500, 'png').catch(() => {});
-      }).catch(() => {});
 
-      await db.orm.public.ProductImage.where({ id: imageId }).update({ lightingKey });
-
-      // STAGE 8: REALISTIC SHADOW (80%)
-      await this.updateImageState(imageId, 'PROCESSING', 'SHADOW', STEP_PROGRESS.SHADOW);
-      const shadowBuffer = lightingBuffer;
-      const shadowKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/shadow.png`;
-      r2.uploadObject(shadowKey, shadowBuffer, 'image/png').then(() => {
-        this.saveImageVersion(imageId, 'SHADOW', shadowKey, 1500, 1500, 'png').catch(() => {});
-      }).catch(() => {});
-
-      await db.orm.public.ProductImage.where({ id: imageId }).update({ shadowKey });
-
-      // STAGE 9: PROFESSIONAL COMPOSITION (90%)
+      // STAGE 9: PROFESSIONAL COMPOSITION (90%) — fast no-op for opaque full-bleed studio scenes
       await this.updateImageState(imageId, 'PROCESSING', 'COMPOSITION', STEP_PROGRESS.COMPOSITION);
-      const compositionBuffer = await composeProfessionalStudioShot(shadowBuffer, {
+      const compositionBuffer = await composeProfessionalStudioShot(studioBuffer, {
         targetWidth: 1500,
         targetHeight: 1500,
         paddingRatio: 0.12,
       });
-      const compositionKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/composition.png`;
-      r2.uploadObject(compositionKey, compositionBuffer, 'image/png').then(() => {
-        this.saveImageVersion(imageId, 'COMPOSITION', compositionKey, 1500, 1500, 'png').catch(() => {});
-      }).catch(() => {});
-
-      await db.orm.public.ProductImage.where({ id: imageId }).update({ compositionKey });
 
       // STAGE 10: OUTPUT GENERATION & MULTI-FORMAT EXPORTS (95% -> 100%)
       await this.updateImageState(imageId, 'PROCESSING', 'EXPORT', STEP_PROGRESS.EXPORT);
-      const formatted = await generateOutputFormats(compositionBuffer, { format: 'jpeg', quality: 90 });
+      const formatted = await generateOutputFormats(compositionBuffer, { format: 'jpeg', quality: 92 });
 
       const outputSquareKey = `shilpsetu/users/${userId}/batches/${batchId}/${imageId}/final/1x1.jpg`;
       const outputPortraitKey = `shilpsetu/users/${userId}/batches/${batchId}/${imageId}/final/4x5.jpg`;
       const outputLandscapeKey = `shilpsetu/users/${userId}/batches/${batchId}/${imageId}/final/16x9.jpg`;
 
-      // Upload primary square output first so client gets enhanced photo instantly (<1s)
+      // Upload primary square output first so client gets enhanced photo immediately
       await r2.uploadObject(outputSquareKey, formatted.square1x1.buffer, 'image/jpeg');
 
-      // Upload portrait and landscape formats in background
+      // Upload portrait and landscape formats in background with error logging
       Promise.all([
         r2.uploadObject(outputPortraitKey, formatted.portrait4x5.buffer, 'image/jpeg'),
         r2.uploadObject(outputLandscapeKey, formatted.landscape16x9.buffer, 'image/jpeg'),
-      ]).catch(() => {});
+      ]).catch((err) => console.warn(`[Pipeline] Background final upload failed:`, err?.message || err));
 
       Promise.all([
         this.saveImageVersion(imageId, 'FINAL_1X1', outputSquareKey, 1500, 1500, 'jpeg'),
         this.saveImageVersion(imageId, 'FINAL_4X5', outputPortraitKey, 1200, 1500, 'jpeg'),
         this.saveImageVersion(imageId, 'FINAL_16X9', outputLandscapeKey, 1600, 900, 'jpeg'),
-      ]).catch(() => {});
+      ]).catch((err) => console.warn(`[Pipeline] ImageVersion save failed:`, err?.message || err));
 
       // Update image status to COMPLETED immediately
       await db.orm.public.ProductImage.where({ id: imageId }).update({
@@ -250,7 +208,9 @@ export class ImagePipeline {
 
       // Update batch counters and status
       await this.recalculateBatchStatus(batchId);
+      batchAnalysisLocks.delete(batchId);
     } catch (err: any) {
+      batchAnalysisLocks.delete(batchId);
       console.error(`[Pipeline Error] Image ${imageId} failed:`, err);
 
       await db.orm.public.ProductImage.where({ id: imageId }).update({

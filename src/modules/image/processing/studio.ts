@@ -1,11 +1,14 @@
 import sharp, { type OverlayOptions } from 'sharp';
+import fs from 'node:fs';
+import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { aiService } from '../ai/ai.service';
 import type { ProductSpecification, StudioStyle } from '../ai/ai.types';
 import { enhanceCraftCutout } from './lighting';
+import { blendProductWithEnvironment } from './harmonize';
 import { env } from '../../../config/env';
-import { seeObjectAndGenerateBackgroundPrompt } from '../ai/vision-background';
+import { seeObjectAndGenerateBackgroundPrompt, synthesizeCraftBackgroundPrompt } from '../ai/vision-background';
 import { generateAIBackgroundFromCutout } from '../ai/cloudinary.ai';
 
 export interface StudioReconstructionResult {
@@ -170,81 +173,80 @@ export function resolveContextualStyle(
 // Cache generated background per batch so all photos of the same craft share the background instantly
 const batchBackgroundCache = new Map<string, Promise<{ buffer: Buffer; promptUsed: string; model: string } | null>>();
 
+// Automatic cooldown so exhausted/unfunded AI providers don't slow down requests or spam 429 logs.
+// When you recharge Gemini/OpenAI (or restart the server), they automatically resume.
+const PROVIDER_COOLDOWN_MS = 30 * 60 * 1000;
+const providerCooldownUntil = new Map<string, number>();
+
+function isProviderCoolingDown(name: string): boolean {
+  const until = providerCooldownUntil.get(name);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    providerCooldownUntil.delete(name);
+    return false;
+  }
+  return true;
+}
+
+function setProviderCooldown(name: string, ms: number = PROVIDER_COOLDOWN_MS): void {
+  providerCooldownUntil.set(name, Date.now() + ms);
+}
+
 /**
  * Uses Gemini API (Imagen 3 Fast) to generate a photorealistic background environment
  * specifically tailored to and related to the artisan craft product, with low latency (<5s).
  */
 export async function generateGeminiStudioBackground(
   backgroundPrompt: string,
-  targetWidth: number = 2000,
-  targetHeight: number = 2000,
-  timeoutMs: number = 9000
+  targetWidth: number = 1500,
+  targetHeight: number = 1500,
+  timeoutMs: number = 3200
 ): Promise<{ buffer: Buffer; promptUsed: string; model: string } | null> {
-  if (!env.GEMINI_API_KEY) {
-    console.warn('[Studio] GEMINI_API_KEY is not configured for background generation');
+  if (!env.GEMINI_API_KEY || isProviderCoolingDown('gemini')) {
     return null;
   }
 
   const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
-  const aspectRatio =
-    targetWidth === targetHeight
-      ? '1:1'
-      : targetWidth > targetHeight
-      ? '4:3'
-      : '3:4';
+  const contextualPrompt = `${backgroundPrompt}. Empty clean commercial studio product photography background surface ready for placing a craft product in the center foreground, soft directional key light from upper left, photorealistic, shallow depth of field, no objects or products in the center foreground, no watermarks, no text`;
 
-  const contextualPrompt = `${backgroundPrompt}. Commercial studio product photography setting, empty clean surface in the foreground center ready for placing the artisan craft, soft directional key light from upper left, photorealistic 8k commercial photography, realistic textures, shallow depth of field, no props or objects in center foreground, no watermarks, no text`;
+  const model = 'gemini-2.5-flash-image';
+  try {
+    const generationPromise = ai.models.generateContent({
+      model,
+      contents: contextualPrompt,
+      config: {
+        responseModalities: ['IMAGE'],
+      },
+    });
 
-  // Prioritize fast low-latency model (imagen-3.0-fast-generate-001) for sub-5 second responses
-  const models = ['imagen-3.0-fast-generate-001', 'imagen-3.0-generate-002'];
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`Gemini ${model} timed out after ${timeoutMs}ms`)), timeoutMs)
+    );
 
-  for (const model of models) {
-    try {
-      console.log(`[Studio] Calling Gemini API (${model}) to generate product-related background (timeout: ${timeoutMs}ms)...`);
-      
-      const generationPromise = ai.models.generateImages({
+    const response: any = await Promise.race([generationPromise, timeoutPromise]);
+    const parts = response?.candidates?.[0]?.content?.parts || [];
+    const imagePart = parts.find((p: any) => p?.inlineData?.data);
+    if (imagePart?.inlineData?.data) {
+      const rawBuffer = Buffer.from(imagePart.inlineData.data, 'base64');
+      const resized = await sharp(rawBuffer)
+        .resize(targetWidth, targetHeight, { fit: 'cover' })
+        .png({ compressionLevel: 1 })
+        .toBuffer();
+
+      console.log(`[Studio] ✅ Gemini (${model}) background generated (${resized.length} bytes)`);
+      return {
+        buffer: resized,
+        promptUsed: contextualPrompt,
         model,
-        prompt: contextualPrompt,
-        config: {
-          numberOfImages: 1,
-          aspectRatio: aspectRatio as any,
-          outputMimeType: 'image/png',
-        },
-      });
-
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`Gemini Imagen ${model} timed out after ${timeoutMs}ms`)), timeoutMs)
-      );
-
-      const response: any = await Promise.race([generationPromise, timeoutPromise]);
-
-      const generatedImages = response?.generatedImages;
-      if (
-        generatedImages &&
-        generatedImages.length > 0 &&
-        generatedImages[0]?.image?.imageBytes
-      ) {
-        const imageBytes = generatedImages[0].image.imageBytes;
-        const rawBuffer = Buffer.from(imageBytes, 'base64');
-        const resized = await sharp(rawBuffer)
-          .resize(targetWidth, targetHeight, { fit: 'cover' })
-          .png()
-          .toBuffer();
-
-        console.log(
-          `[Studio] ✅ Gemini API background generated successfully (${resized.length} bytes) using ${model}`
-        );
-        return {
-          buffer: resized,
-          promptUsed: contextualPrompt,
-          model,
-        };
-      }
-    } catch (err: any) {
-      console.warn(`[Studio] Gemini API Imagen error (${model}):`, err?.message || err);
-      if (err?.message?.includes('Gemini Enterprise Agent Platform') || err?.message?.includes('Vertex AI')) {
-        break;
-      }
+      };
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || err);
+    if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota')) {
+      setProviderCooldown('gemini');
+      console.warn('[Studio] Gemini quota exhausted — cooling down for 30 min (using local photorealistic backdrops).');
+    } else {
+      console.warn(`[Studio] Gemini image error (${model}):`, msg);
     }
   }
 
@@ -252,55 +254,67 @@ export async function generateGeminiStudioBackground(
 }
 
 /**
- * Uses OpenAI DALL-E 3 to generate a photorealistic commercial studio background
+ * Uses OpenAI image generation to produce a photorealistic commercial studio background
  * tailored to the detected craft product.
  */
 export async function generateOpenAIStudioBackground(
   backgroundPrompt: string,
-  targetWidth: number = 2000,
-  targetHeight: number = 2000,
-  timeoutMs: number = 7000
+  targetWidth: number = 1500,
+  targetHeight: number = 1500,
+  timeoutMs: number = 3200
 ): Promise<{ buffer: Buffer; promptUsed: string; model: string } | null> {
-  if (!env.OPENAI_API_KEY) {
+  if (!env.OPENAI_API_KEY || isProviderCoolingDown('openai')) {
     return null;
   }
 
-  const openai = new OpenAI({ apiKey: env.OPENAI_API_KEY });
-  const contextualPrompt = `${backgroundPrompt}. Professional commercial studio product photography environment, clean empty tabletop surface in foreground center ready to place product, soft natural directional key light from upper left, shallow depth of field with blurry background, photorealistic 8k commercial photography, absolutely no objects or products in center foreground, no watermarks, no text`;
+  const openai = new OpenAI({ apiKey: env.OPENAI_API_KEY, timeout: timeoutMs });
+  const contextualPrompt = `${backgroundPrompt}. Professional commercial studio product photography environment, clean empty tabletop surface in foreground center ready to place product, soft natural directional key light from upper left, shallow depth of field with blurry background, photorealistic, no objects or products in center foreground, no watermarks, no text`;
 
   try {
-    console.log(`[Studio] Calling OpenAI DALL-E 3 for product-related background (timeout: ${timeoutMs}ms)...`);
     const generationPromise = openai.images.generate({
-      model: 'dall-e-3',
+      model: 'gpt-image-1',
       prompt: contextualPrompt,
       n: 1,
       size: '1024x1024',
-      response_format: 'b64_json',
-      quality: 'standard',
     });
 
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`OpenAI DALL-E 3 timed out after ${timeoutMs}ms`)), timeoutMs)
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`OpenAI image timed out after ${timeoutMs}ms`)), timeoutMs)
     );
 
     const response: any = await Promise.race([generationPromise, timeoutPromise]);
-    const b64 = response?.data?.[0]?.b64_json;
-    if (b64) {
-      const rawBuffer = Buffer.from(b64, 'base64');
+    const item = response?.data?.[0];
+    let rawBuffer: Buffer | null = null;
+    if (item?.b64_json) {
+      rawBuffer = Buffer.from(item.b64_json, 'base64');
+    } else if (item?.url) {
+      const imgRes = await fetch(item.url);
+      if (imgRes.ok) {
+        rawBuffer = Buffer.from(await imgRes.arrayBuffer());
+      }
+    }
+
+    if (rawBuffer) {
       const resized = await sharp(rawBuffer)
         .resize(targetWidth, targetHeight, { fit: 'cover' })
-        .png()
+        .png({ compressionLevel: 1 })
         .toBuffer();
 
-      console.log(`[Studio] ✅ OpenAI DALL-E 3 background generated successfully (${resized.length} bytes)`);
+      console.log(`[Studio] ✅ OpenAI background generated (${resized.length} bytes)`);
       return {
         buffer: resized,
         promptUsed: contextualPrompt,
-        model: 'dall-e-3',
+        model: 'gpt-image-1',
       };
     }
   } catch (err: any) {
-    console.warn('[Studio] OpenAI DALL-E 3 background error:', err?.message || err);
+    const msg = String(err?.message || err);
+    if (msg.includes('429') || msg.includes('no credits') || msg.includes('insufficient_quota')) {
+      setProviderCooldown('openai');
+      console.warn('[Studio] OpenAI credits exhausted — cooling down for 30 min (using local photorealistic backdrops).');
+    } else {
+      console.warn('[Studio] OpenAI background error:', msg);
+    }
   }
 
   return null;
@@ -320,6 +334,7 @@ export async function reconstructStudioEnvironment(
     imageId?: string | undefined;
     targetWidth?: number | undefined;
     targetHeight?: number | undefined;
+    customPrompt?: string | undefined;
   }
 ): Promise<StudioReconstructionResult> {
   const targetW = options?.targetWidth ?? 2000;
@@ -333,107 +348,39 @@ export async function reconstructStudioEnvironment(
     productType: productSpec?.productType,
   });
 
-  // 2. Vision AI: Inspect the object and dynamically synthesize tailored background prompt
+  // 2. Prompt synthesis: reuse already-computed productSpec (0ms!) instead of firing a redundant
+  // second Vision AI waterfall that adds 4-20s of latency.
   const requestedStyleStr = typeof style === 'string' ? style : 'smart_contextual';
-  const visionContext = await seeObjectAndGenerateBackgroundPrompt(
-    cleanedProductBuffer,
-    productSpec,
-    requestedStyleStr
+  const hasRichSpec = Boolean(
+    productSpec?.productType &&
+    productSpec.productType.toLowerCase() !== 'unknown' &&
+    productSpec.productType.toLowerCase() !== 'product'
   );
+  const customPromptText = options?.customPrompt?.trim() || '';
+  const visionContext = hasRichSpec
+    ? synthesizeCraftBackgroundPrompt(productSpec, requestedStyleStr)
+    : await seeObjectAndGenerateBackgroundPrompt(cleanedProductBuffer, productSpec, requestedStyleStr);
+
+  if (customPromptText) {
+    visionContext.backgroundPrompt = `${customPromptText}. Complementing the ${visionContext.detectedCraft || 'artisan craft'} in authentic commercial studio photography lighting with a clean grounded surface.`;
+  }
 
   const detectedCraft = visionContext.detectedCraft || productSpec?.productType || 'Artisan Craft';
   console.log(
-    `[Studio] Vision AI identified object: "${detectedCraft}". Tailored background prompt: "${visionContext.backgroundPrompt}"`
+    `[Studio] Identified object: "${detectedCraft}" (${hasRichSpec ? 'reused analysis, 0ms' : 'vision AI'}${customPromptText ? ' + customPrompt' : ''}). Prompt: "${visionContext.backgroundPrompt}"`
   );
 
-  // 3. GENERATIVE AI BACKGROUND PIPELINE
-  // Strategy A: Cloudinary GenAI Background Replacement (Cutout-to-scene generative placement)
-  if (env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET) {
-    try {
-      console.log(`[Studio] 🎨 Generating background with Cloudinary GenAI for "${detectedCraft}"...`);
-      const cloudResult = await generateAIBackgroundFromCutout(
-        cleanedProductBuffer,
-        visionContext.backgroundPrompt,
-        { timeoutMs: 25000 }
-      );
-      if (cloudResult?.buffer) {
-        const resized = await sharp(cloudResult.buffer)
-          .resize(targetW, targetH, { fit: 'cover' })
-          .png()
-          .toBuffer();
-
-        console.log(`[Studio] ✅ Cloudinary GenAI background generated successfully for "${detectedCraft}"!`);
-        return {
-          studioBuffer: resized,
-          style: visionContext.surfaceType,
-          detectedCraft,
-          contextualBackdrop: `${detectedCraft} on Cloudinary AI Studio Background`,
-          method: 'cloudinary_genai_background_replace',
-          promptUsed: cloudResult.promptUsed,
-        };
-      }
-    } catch (err: any) {
-      console.warn('[Studio] Cloudinary GenAI background replace error:', err?.message || err);
-    }
-  }
-
-  // Strategy B: Multimodal Generative Backgrounds (OpenAI DALL-E 3 / Gemini Imagen 3) + Seamless Compositing
-  let aiBg: { buffer: Buffer; promptUsed: string; model: string } | null = null;
-  if (options?.batchId && batchBackgroundCache.has(options.batchId)) {
-    console.log(`[Studio] ⚡ Instant batch reuse of AI background for batch ${options.batchId}`);
-    aiBg = await batchBackgroundCache.get(options.batchId)!;
-  } else {
-    const bgPromise = (async () => {
-      // Try OpenAI DALL-E 3 first if key is available
-      if (env.OPENAI_API_KEY) {
-        const dalle = await generateOpenAIStudioBackground(visionContext.backgroundPrompt, targetW, targetH, 20000);
-        if (dalle) return dalle;
-      }
-      // Try Gemini Imagen 3
-      if (env.GEMINI_API_KEY) {
-        const gemini = await generateGeminiStudioBackground(visionContext.backgroundPrompt, targetW, targetH, 8000);
-        if (gemini) return gemini;
-      }
-      return null;
-    })();
-
-    if (options?.batchId) {
-      batchBackgroundCache.set(options.batchId, bgPromise);
-    }
-    aiBg = await bgPromise;
-  }
-
-  if (aiBg) {
-    console.log(
-      `[Studio] ✅ AI generated background (${aiBg.model}) for "${detectedCraft}" related to product!`
-    );
-
-    // Seamlessly composite the enhanced product cutout onto the AI-generated background
-    const compositeBuffer = await compositeProductSeamlessly(
-      enhancedCutout,
-      aiBg.buffer,
-      targetW,
-      targetH,
-      {
-        surfaceType: visionContext.surfaceType,
-      }
-    );
-
-    return {
-      studioBuffer: compositeBuffer,
-      style: visionContext.surfaceType,
-      detectedCraft,
-      contextualBackdrop: `${detectedCraft} on ${aiBg.model} AI Background`,
-      method: `${aiBg.model}_generative_background`,
-      promptUsed: aiBg.promptUsed,
-    };
-  }
-
-  // 4. Resilient Fallback: High-Resolution Procedural Composite Backdrop
-  // (Used only if offline or GenAI service is unavailable)
-  console.log(
-    `[Studio] GenAI unavailable, falling back to seamless procedural composite studio...`
-  );
+  // 3. Fast path for clean/explicit studio styles: composite directly in <500ms without waiting on GenAI
+  const normRequested = requestedStyleStr.toLowerCase().trim();
+  const isInstantStudioStyle =
+    !customPromptText &&
+    (normRequested === 'clean_marketplace' ||
+      normRequested === 'white_studio' ||
+      normRequested === 'artisan_workshop' ||
+      normRequested === 'wooden_surface' ||
+      normRequested === 'luxury_showcase' ||
+      normRequested === 'marble_surface' ||
+      normRequested === 'luxury');
 
   const contextual = resolveContextualStyle(
     {
@@ -443,6 +390,110 @@ export async function reconstructStudioEnvironment(
     } as any,
     style
   );
+
+  if (!isInstantStudioStyle) {
+    // 4. Single-shot fast GenAI background with hard 3.5s budget (no 25s + 20s + 8s sequential waterfall!)
+    let aiBg: { buffer: Buffer; promptUsed: string; model: string } | null = null;
+    if (options?.batchId && batchBackgroundCache.has(options.batchId)) {
+      console.log(`[Studio] ⚡ Instant batch reuse of AI background for batch ${options.batchId}`);
+      aiBg = await batchBackgroundCache.get(options.batchId)!;
+    } else {
+      const fastProviders: Array<Promise<{ buffer: Buffer; promptUsed: string; model: string } | null>> = [];
+      if (env.GEMINI_API_KEY && !isProviderCoolingDown('gemini')) {
+        fastProviders.push(generateGeminiStudioBackground(visionContext.backgroundPrompt, targetW, targetH, 3000));
+      }
+      if (env.OPENAI_API_KEY && !isProviderCoolingDown('openai')) {
+        fastProviders.push(generateOpenAIStudioBackground(visionContext.backgroundPrompt, targetW, targetH, 3000));
+      }
+      if (
+        env.CLOUDINARY_CLOUD_NAME &&
+        env.CLOUDINARY_API_KEY &&
+        env.CLOUDINARY_API_SECRET &&
+        !isProviderCoolingDown('cloudinary')
+      ) {
+        fastProviders.push(
+          generateAIBackgroundFromCutout(cleanedProductBuffer, visionContext.backgroundPrompt, { timeoutMs: 3000 })
+            .then(async (res) => {
+              if (!res?.buffer) {
+                setProviderCooldown('cloudinary', 5 * 60 * 1000);
+                return null;
+              }
+              const resized = await sharp(res.buffer).resize(targetW, targetH, { fit: 'cover' }).png({ compressionLevel: 1 }).toBuffer();
+              return { buffer: resized, promptUsed: res.promptUsed, model: 'cloudinary_genai' };
+            })
+            .catch(() => {
+              setProviderCooldown('cloudinary', 5 * 60 * 1000);
+              return null;
+            })
+        );
+      }
+
+      if (fastProviders.length > 0) {
+        // Hard 3.2s budget so the entire pipeline always finishes under 5s
+        aiBg = await new Promise<{ buffer: Buffer; promptUsed: string; model: string } | null>((resolve) => {
+          let settled = false;
+          let pending = fastProviders.length;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(null);
+            }
+          }, 3200);
+
+          for (const p of fastProviders) {
+            p.then((res) => {
+              if (res && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(res);
+                return;
+              }
+              pending -= 1;
+              if (pending === 0 && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(null);
+              }
+            }).catch(() => {
+              pending -= 1;
+              if (pending === 0 && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(null);
+              }
+            });
+          }
+        });
+      }
+
+      // Only cache successful backgrounds so a transient failure never poisons the batch
+      if (aiBg && options?.batchId) {
+        batchBackgroundCache.set(options.batchId, Promise.resolve(aiBg));
+      }
+    }
+
+    if (aiBg) {
+      console.log(`[Studio] ✅ AI background (${aiBg.model}) ready for "${detectedCraft}"`);
+      const compositeBuffer = await compositeProductSeamlessly(
+        enhancedCutout,
+        aiBg.buffer,
+        targetW,
+        targetH,
+        { surfaceType: visionContext.surfaceType }
+      );
+
+      return {
+        studioBuffer: compositeBuffer,
+        style: visionContext.surfaceType,
+        detectedCraft,
+        contextualBackdrop: `${detectedCraft} on ${aiBg.model} AI Background`,
+        method: `${aiBg.model}_generative_background`,
+        promptUsed: aiBg.promptUsed,
+      };
+    }
+  }
+
+  // 5. Instant High-Resolution Studio Backdrop Composite (sub-second, always reliable)
   const backdrop = await createSeamlessStudioBackdrop(contextual.styleKey, targetW, targetH);
 
   const compositeBuffer = await compositeProductSeamlessly(
@@ -460,7 +511,7 @@ export async function reconstructStudioEnvironment(
     style: contextual.styleKey,
     detectedCraft,
     contextualBackdrop: contextual.name,
-    method: 'contextual_craft_studio',
+    method: isInstantStudioStyle ? 'instant_studio_backdrop' : 'contextual_craft_studio',
     promptUsed: contextual.contextDesc,
   };
 }
@@ -468,6 +519,30 @@ export async function reconstructStudioEnvironment(
 // ─── Realistic Studio Backdrops ──────────────────────
 
 const backdropCache = new Map<string, Buffer>();
+
+const BACKDROPS_DIR = path.resolve(process.cwd(), 'src', 'assets', 'backdrops');
+
+function resolveBackdropAssetFile(styleKey: string): string | null {
+  const aliases: Record<string, string> = {
+    clean_marketplace: 'white_studio',
+    white_studio: 'white_studio',
+    botanical_lifestyle: 'botanical_lifestyle',
+    artisan_workshop: 'artisan_workshop',
+    wooden_surface: 'artisan_workshop',
+    pottery_terracotta: 'pottery_terracotta',
+    heritage_courtyard: 'heritage_courtyard',
+    luxury_showcase: 'luxury_showcase',
+    marble_surface: 'luxury_showcase',
+    luxury: 'luxury_showcase',
+    textile_handloom: 'botanical_lifestyle',
+  };
+  const fileBase = aliases[styleKey] || 'artisan_workshop';
+  for (const ext of ['.png', '.jpg', '.jpeg', '.webp']) {
+    const candidate = path.join(BACKDROPS_DIR, `${fileBase}${ext}`);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
 
 export async function createSeamlessStudioBackdrop(
   style: StudioStyle | string,
@@ -477,6 +552,17 @@ export async function createSeamlessStudioBackdrop(
   const cacheKey = `${style}_${width}_${height}`;
   if (backdropCache.has(cacheKey)) {
     return backdropCache.get(cacheKey)!;
+  }
+
+  // Prefer real photorealistic local studio backdrop assets (0ms network, 100% free)
+  const assetPath = resolveBackdropAssetFile(String(style).toLowerCase().trim());
+  if (assetPath) {
+    const loaded = await sharp(assetPath)
+      .resize(width, height, { fit: 'cover', position: 'center' })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+    backdropCache.set(cacheKey, loaded);
+    return loaded;
   }
 
   let svgBg = '';
@@ -516,15 +602,11 @@ export async function createSeamlessStudioBackdrop(
       break;
   }
 
-  // Render SVG to sharp buffer
-  let baseBuffer = await sharp(Buffer.from(svgBg))
+  // Render SVG directly to sharp buffer (skip slow feTurbulence grain resize on cold start)
+  const baseBuffer = await sharp(Buffer.from(svgBg))
     .resize(width, height)
-    .jpeg({ quality: 98 })
+    .jpeg({ quality: 95 })
     .toBuffer();
-
-  // Add subtle photographic noise grain for realism
-  const grainResult = await addPhotographicGrain(baseBuffer, width, height);
-  baseBuffer = Buffer.from(grainResult);
 
   backdropCache.set(cacheKey, baseBuffer);
   return baseBuffer;
@@ -620,6 +702,16 @@ function createBotanicalLifestyleSVG(width: number, height: number): string {
       <!-- Horizon line with subtle depth shadow -->
       <line x1="0" y1="${tableY}" x2="${width}" y2="${tableY}" stroke="#B8A798" stroke-width="2" opacity="0.45"/>
       <rect y="${tableY}" width="100%" height="14" fill="black" opacity="0.04"/>
+
+      <!-- Softly out-of-focus background potted botanical plant -->
+      <g filter="url(#dofPlantBlur)" opacity="0.88">
+        <!-- Botanical leaves -->
+        <ellipse cx="${potX + potW * 0.28}" cy="${potY - potH * 0.32}" rx="${potW * 0.24}" ry="${potH * 0.42}" fill="url(#leafDeep)" transform="rotate(-24 ${potX + potW * 0.28} ${potY - potH * 0.32})"/>
+        <ellipse cx="${potX + potW * 0.72}" cy="${potY - potH * 0.30}" rx="${potW * 0.22}" ry="${potH * 0.40}" fill="url(#leafMid)" transform="rotate(22 ${potX + potW * 0.72} ${potY - potH * 0.30})"/>
+        <ellipse cx="${potX + potW * 0.50}" cy="${potY - potH * 0.46}" rx="${potW * 0.20}" ry="${potH * 0.46}" fill="url(#leafFresh)"/>
+        <!-- Minimalist ceramic pot -->
+        <path d="M ${potX} ${potY} L ${potX + potW} ${potY} L ${potX + potW * 0.86} ${potY + potH} L ${potX + potW * 0.14} ${potY + potH} Z" fill="url(#whitePot)"/>
+      </g>
 
       <!-- Directional Morning Window Sunlight Beam -->
       <rect width="100%" height="100%" fill="url(#morningLight)"/>
@@ -994,87 +1086,12 @@ export async function compositeProductSeamlessly(
   canvasHeight: number,
   options?: { surfaceType?: string }
 ): Promise<Buffer> {
-  const bg = sharp(backgroundBuffer).resize(canvasWidth, canvasHeight, { fit: 'cover' });
-
-  // Scale product to take ~72% of canvas height
-  const maxW = Math.round(canvasWidth * 0.72);
-  const maxH = Math.round(canvasHeight * 0.72);
-
-  const resizedProduct = await sharp(cutoutBuffer)
-    .resize(maxW, maxH, {
-      fit: 'inside',
-      withoutEnlargement: false,
-    })
-    .toBuffer();
-
-  const productMeta = await sharp(resizedProduct).metadata();
-  const pWidth = productMeta.width || maxW;
-  const pHeight = productMeta.height || maxH;
-
-  const left = Math.round((canvasWidth - pWidth) / 2);
-  const top = Math.round((canvasHeight - pHeight) * 0.42);
-
-  // 1. Dark ambient occlusion core (tight shadow directly below base contact points)
-  const aoWidth = Math.round(pWidth * 0.85);
-  const aoHeight = Math.max(16, Math.round(pHeight * 0.08));
-  const aoSvg = `
-    <svg width="${aoWidth}" height="${aoHeight}" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <radialGradient id="ao" cx="50%" cy="20%" rx="50%" ry="80%">
-          <stop offset="0%" stop-color="#000000" stop-opacity="0.32"/>
-          <stop offset="40%" stop-color="#000000" stop-opacity="0.16"/>
-          <stop offset="85%" stop-color="#000000" stop-opacity="0.04"/>
-          <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
-        </radialGradient>
-      </defs>
-      <rect width="100%" height="100%" fill="url(#ao)"/>
-    </svg>
-  `;
-  const aoBuffer = await sharp(Buffer.from(aoSvg)).blur(6).png().toBuffer();
-
-  // 2. Soft diffused ground pool shadow (spreads natural shadow across the surface plane)
-  const poolWidth = Math.round(pWidth * 1.05);
-  const poolHeight = Math.max(24, Math.round(pHeight * 0.16));
-  const poolSvg = `
-    <svg width="${poolWidth}" height="${poolHeight}" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <radialGradient id="pool" cx="50%" cy="30%" rx="50%" ry="70%">
-          <stop offset="0%" stop-color="#000000" stop-opacity="0.22"/>
-          <stop offset="45%" stop-color="#000000" stop-opacity="0.10"/>
-          <stop offset="80%" stop-color="#000000" stop-opacity="0.02"/>
-          <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
-        </radialGradient>
-      </defs>
-      <ellipse cx="${Math.round(poolWidth / 2)}" cy="${Math.round(poolHeight / 2)}" rx="${Math.round(poolWidth * 0.48)}" ry="${Math.round(poolHeight * 0.45)}" fill="url(#pool)"/>
-    </svg>
-  `;
-  const poolBuffer = await sharp(Buffer.from(poolSvg)).blur(14).png().toBuffer();
-
-  const compositeLayers: OverlayOptions[] = [
-    // Diffused ground shadow
-    {
-      input: poolBuffer,
-      left: Math.max(0, Math.round(left + (pWidth - poolWidth) / 2)),
-      top: Math.max(0, Math.round(top + pHeight - poolHeight * 0.45)),
-      blend: 'multiply',
-    },
-    // Tight ambient occlusion shadow
-    {
-      input: aoBuffer,
-      left: Math.max(0, Math.round(left + (pWidth - aoWidth) / 2)),
-      top: Math.max(0, Math.round(top + pHeight - aoHeight * 0.55)),
-      blend: 'multiply',
-    },
-    // Enhanced product on top
-    {
-      input: resizedProduct,
-      left: Math.max(0, left),
-      top: Math.max(0, top),
-      blend: 'over',
-    },
-  ];
-
-  return bg.composite(compositeLayers).png().toBuffer();
+  return blendProductWithEnvironment(cutoutBuffer, backgroundBuffer, {
+    canvasWidth,
+    canvasHeight,
+    surfaceType: options?.surfaceType ?? 'white_studio',
+    productScale: 0.66,
+  });
 }
 
 export const compositeProductOnBackground = compositeProductSeamlessly;

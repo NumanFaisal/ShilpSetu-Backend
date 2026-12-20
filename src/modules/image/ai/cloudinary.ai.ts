@@ -42,29 +42,37 @@ export async function generateAIBackgroundFromCutout(
     .trim();
 
   const folder = options?.folder || 'shilpsetu_ai_studio';
-  const timeoutMs = options?.timeoutMs || 25000;
+  const timeoutMs = options?.timeoutMs || 3000;
+  const deadline = Date.now() + timeoutMs;
 
   try {
-    console.log(`[Cloudinary AI] Uploading cutout to generate AI background with prompt: "${sanitizedPrompt}"`);
-
-    // 1. Upload transparent cutout
-    const uploadResult: any = await new Promise((resolve, reject) => {
-      const uploadStream = cloudinary.uploader.upload_stream(
-        {
-          folder,
-          resource_type: 'image',
-          format: 'png',
-        },
-        (error, result) => {
-          if (error) reject(error);
-          else resolve(result);
-        }
-      );
-      uploadStream.end(cutoutBuffer);
-    });
+    // 1. Upload transparent cutout (bounded by overall timeout budget)
+    const uploadResult: any = await Promise.race([
+      new Promise((resolve, reject) => {
+        const uploadStream = cloudinary.uploader.upload_stream(
+          {
+            folder,
+            resource_type: 'image',
+            format: 'png',
+          },
+          (error, result) => {
+            if (error) reject(error);
+            else resolve(result);
+          }
+        );
+        uploadStream.end(cutoutBuffer);
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Cloudinary upload timed out after ${timeoutMs}ms`)), timeoutMs)
+      ),
+    ]);
 
     if (!uploadResult?.public_id) {
-      console.warn('[Cloudinary AI] Upload failed without public_id');
+      return null;
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 300) {
       return null;
     }
 
@@ -73,31 +81,31 @@ export async function generateAIBackgroundFromCutout(
       transformation: [
         { effect: `gen_background_replace:prompt_${sanitizedPrompt}` },
         { fetch_format: 'png' },
-        { quality: 'auto:best' },
+        { quality: 'auto:good' },
       ],
     });
 
-    console.log(`[Cloudinary AI] Fetching generated AI background from: ${genAiUrl}`);
-
-    // 3. Fetch the AI generated image
+    // 3. Fetch the AI generated image within remaining timeout budget
     const controller = new AbortController();
-    const timeoutTimer = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutTimer = setTimeout(() => controller.abort(), remainingMs);
 
     const response = await fetch(genAiUrl, { signal: controller.signal });
     clearTimeout(timeoutTimer);
 
     if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      console.warn(
-        `[Cloudinary AI] GenAI background request failed (${response.status}): ${errorText.slice(0, 200)}`
-      );
+      if (response.status === 423) {
+        console.warn('[Cloudinary AI] GenAI background still generating (423 Locked) — skipping for sub-5s budget.');
+      } else {
+        const errorText = await response.text().catch(() => '');
+        console.warn(`[Cloudinary AI] GenAI request failed (${response.status}): ${errorText.slice(0, 150)}`);
+      }
       return null;
     }
 
     const arrayBuf = await response.arrayBuffer();
     const buffer = Buffer.from(arrayBuf);
 
-    console.log(`[Cloudinary AI] ✅ Successfully generated AI background (${buffer.length} bytes)`);
+    console.log(`[Cloudinary AI] ✅ Generated AI background (${buffer.length} bytes)`);
 
     return {
       buffer,
@@ -105,7 +113,7 @@ export async function generateAIBackgroundFromCutout(
       promptUsed: sanitizedPrompt,
     };
   } catch (err: any) {
-    console.warn('[Cloudinary AI] Generative background replace failed:', err.message);
+    console.warn('[Cloudinary AI] Generative background replace skipped:', err.message);
     return null;
   }
 }

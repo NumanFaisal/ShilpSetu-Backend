@@ -95,7 +95,7 @@ export async function seeObjectAndGenerateBackgroundPrompt(
   if (env.OPENAI_API_KEY) {
     try {
       console.log('[Vision AI] Step 1: Trying OpenAI GPT-4o-mini Vision...');
-      const openai = new OpenAI({ apiKey: env.OPENAI_API_KEY, timeout: 4000 });
+      const openai = new OpenAI({ apiKey: env.OPENAI_API_KEY, timeout: 2500 });
       const response = await openai.chat.completions.create({
         model: 'gpt-4o-mini',
         messages: [
@@ -137,10 +137,10 @@ export async function seeObjectAndGenerateBackgroundPrompt(
     console.log('[Vision AI] OpenAI key not set, proceeding to Gemini...');
   }
 
-  // ─── 2. SECOND: Gemini API (gemini-2.5-flash -> gemini-2.0-flash -> gemini-1.5-flash) ───
+  // ─── 2. SECOND: Gemini API (active fast Flash models only) ───
   const gemini = getGeminiClient();
   if (gemini) {
-    const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+    const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
     for (const model of geminiModels) {
       try {
         console.log(`[Vision AI] Step 2: Trying Gemini Vision (${model})...`);
@@ -163,7 +163,7 @@ export async function seeObjectAndGenerateBackgroundPrompt(
         });
 
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Gemini ${model} vision timed out after 4000ms`)), 4000)
+          setTimeout(() => reject(new Error(`Gemini ${model} vision timed out after 2500ms`)), 2500)
         );
 
         const response: any = await Promise.race([generatePromise, timeoutPromise]);
@@ -192,12 +192,12 @@ export async function seeObjectAndGenerateBackgroundPrompt(
     console.log('[Vision AI] Gemini did not work, proceeding to Groq...');
   }
 
-  // ─── 3. THIRD: Groq (Multimodal Vision — Free 14,400 req/day) ───
+  // ─── 3. THIRD: Groq (Multimodal Vision — active Llama 4 Scout) ───
   if (env.GROQ_API_KEY) {
     try {
       console.log('[Vision AI] Step 3: Trying Groq Vision...');
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
 
       const groqResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
@@ -207,7 +207,7 @@ export async function seeObjectAndGenerateBackgroundPrompt(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'llama-3.2-11b-vision-preview',
+          model: 'meta-llama/llama-4-scout-17b-16e-instruct',
           messages: [
             {
               role: 'user',

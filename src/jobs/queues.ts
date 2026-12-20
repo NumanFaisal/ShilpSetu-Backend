@@ -9,6 +9,7 @@ export interface ImageJobData {
   productId?: number;
   originalKey: string;
   style?: string;
+  customPrompt?: string;
   resumeFromStep?: string;
   isRetry?: boolean;
 }

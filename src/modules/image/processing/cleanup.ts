@@ -31,19 +31,8 @@ export async function cleanupCutout(
     // Ignore if already trimmed
   }
 
-  // 2. Apply subtle unsharp mask to enhance craft and surface details
-  if (sharpen) {
-    image = image.sharpen({
-      sigma: 1.2,
-      m1: 1.0,
-      m2: 0.4,
-      x1: 2.0,
-      y2: 10.0,
-      y3: 20.0,
-    });
-  }
-
-  // 3. Extend with safe margin
+  // Extend with safe margin and emit fast intermediate PNG
+  // (Sharpening is applied once during material-aware enhanceCraftCutout to avoid double-sharpening halos.)
   image = image.extend({
     top: trimMargin,
     bottom: trimMargin,
@@ -52,5 +41,5 @@ export async function cleanupCutout(
     background: { r: 0, g: 0, b: 0, alpha: 0 },
   });
 
-  return image.png({ quality: 100, compressionLevel: 6 }).toBuffer();
+  return image.png({ compressionLevel: 1 }).toBuffer();
 }

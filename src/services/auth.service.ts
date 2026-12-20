@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { db } from '../prisma/db';
@@ -6,7 +7,7 @@ import { HttpError } from '../lib/http-error';
 import type { SignupInput, SigninInput, SendOtpInput, VerifyOtpInput, PublicUser } from '../modules/auth/auth.types';
 
 const BCRYPT_ROUNDS = 10;
-const TOKEN_EXPIRY = '365d';
+const TOKEN_EXPIRY = '30d';
 const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 /** In-memory OTP store (dev only; swap for Redis in production). */
@@ -31,7 +32,8 @@ export class AuthService {
     }
 
     const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
-    const role = input.role || 'artisan';
+    // Defense in depth: public signup may never self-assign admin
+    const role = input.role === 'buyer' || input.role === 'user' ? input.role : 'artisan';
 
     const user = await db.orm.public.User.create({
       name: input.name,
@@ -73,41 +75,17 @@ export class AuthService {
     const identifier = rawId.toLowerCase();
 
     let user = await db.orm.public.User.where({ phone: identifier }).first();
-    if (!user) {
+    if (!user && rawId !== identifier) {
       user = await db.orm.public.User.where({ phone: rawId }).first();
-    }
-    if (!user) {
-      // Allow login by name/username
-      const allUsers = await db.orm.public.User.all();
-      user = allUsers.find(
-        (u) => u.name.toLowerCase() === identifier || u.phone.toLowerCase() === identifier
-      ) || null;
     }
 
     if (!user) {
-      if (process.env.NODE_ENV !== 'production') {
-        console.log(`[Auth] User "${identifier}" not found during signin. Auto-registering in dev mode...`);
-        const fallbackName = rawId.includes('@') ? rawId.split('@')[0] : rawId;
-        return this.signup({
-          name: fallbackName.charAt(0).toUpperCase() + fallbackName.slice(1),
-          email: identifier,
-          password: input.password,
-          role: (input as any).role || 'artisan',
-        });
-      }
-      throw new HttpError(401, 'Invalid email/username or password. If you do not have an account, please register first.');
+      throw new HttpError(401, 'Invalid email/username or password.');
     }
 
     const valid = await bcrypt.compare(input.password, user.passwordHash);
     if (!valid) {
-      // In development fallback, if user enters a new password or had an OTP seed, sync the password
-      if (process.env.NODE_ENV !== 'production') {
-        console.log(`[Auth] Syncing updated password for user ID ${user.id} in dev mode...`);
-        const newHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
-        await db.orm.public.User.where({ id: user.id }).update({ passwordHash: newHash });
-      } else {
-        throw new HttpError(401, 'Invalid email/username or password');
-      }
+      throw new HttpError(401, 'Invalid email/username or password.');
     }
 
     const token = this.signToken(user.id, user.phone, user.role);
@@ -126,22 +104,25 @@ export class AuthService {
   // ------------------------------------------------------------------
 
   async sendOtp(input: SendOtpInput) {
-    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const code = String(randomInt(100000, 1000000));
     otpStore.set(input.phone, { code, expiresAt: Date.now() + OTP_TTL_MS });
 
-    console.log(`\n===== OTP for ${input.phone}: ${code} (or use '123456' in dev) =====\n`);
+    const isDev = env.NODE_ENV !== 'production';
+    if (isDev) {
+      console.log(`\n===== [DEV] OTP for ${input.phone}: ${code} (or use '123456' in dev) =====\n`);
+    }
 
     return {
       sent: true,
       phone: input.phone,
-      ...(process.env.NODE_ENV !== 'production' ? { devOtp: code } : {}),
+      ...(isDev ? { devOtp: code } : {}),
     };
   }
 
   async verifyOtp(input: VerifyOtpInput) {
     const entry = otpStore.get(input.phone);
-    const isDev = process.env.NODE_ENV !== 'production';
-    const isMasterOtp = input.code === '123456' || input.code === '000000';
+    const isDev = env.NODE_ENV !== 'production';
+    const isMasterOtp = isDev && (input.code === '123456' || input.code === '000000');
 
     if (!entry && !isMasterOtp) {
       throw new HttpError(400, 'No OTP sent to this phone number. Please request an OTP first.');
@@ -165,11 +146,12 @@ export class AuthService {
     if (!user) {
       isNewUser = true;
       const name = input.name || `User ${input.phone.slice(-4)}`;
+      const safeRole = input.role === 'artisan' || input.role === 'buyer' ? input.role : 'user';
       user = await db.orm.public.User.create({
         name,
         phone: input.phone,
         passwordHash: '', // OTP users don't need a password
-        role: input.role || 'user',
+        role: safeRole,
         language: 'en',
       });
     }
@@ -197,7 +179,8 @@ export class AuthService {
     if (!user) throw new HttpError(404, 'User not found');
 
     if (data.name && data.name !== user.name) {
-      user = await db.orm.public.User.where({ id: userId }).update({ name: data.name });
+      const updatedUser = await db.orm.public.User.where({ id: userId }).update({ name: data.name });
+      if (updatedUser) user = updatedUser;
     }
 
     const craftType = (data.crafts && data.crafts.join(', ')) || 'Handicrafts';

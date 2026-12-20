@@ -4,9 +4,18 @@ import { marketplaceService } from '../services/marketplace.service';
 import { artisanService } from '../services/artisan.service';
 import { isMarketplace } from '../modules/marketplace/marketplace.registry';
 import { HttpError } from '../lib/http-error';
+import { db } from '../prisma/db';
 import type { Marketplace } from '../modules/marketplace/marketplace.types';
 
 const router = Router();
+
+async function assertProductOwner(userId: number, role: string, productId: number): Promise<void> {
+  if (role === 'admin') return;
+  const artisanId = await artisanService.requireArtisanId(userId);
+  const product = await db.orm.public.Product.where({ id: productId }).first();
+  if (!product) throw new HttpError(404, 'Product not found.');
+  if (product.artisanId !== artisanId) throw new HttpError(403, 'Forbidden: you do not own this product.');
+}
 
 // ---------------------------------------------------------------------------
 // Public storefront + discovery routes (no auth)
@@ -113,7 +122,15 @@ router.patch('/inquiries/:id/status', authenticate, async (req: Request, res: Re
     if (!['ACCEPTED', 'DECLINED', 'COMPLETED'].includes(status)) {
       throw new HttpError(400, 'Status must be ACCEPTED, DECLINED, or COMPLETED.');
     }
-    const result = await marketplaceService.updateInquiryStatus(Number(req.params.id), status);
+    const inquiryId = Number(req.params.id);
+    if (Number.isNaN(inquiryId)) throw new HttpError(400, 'Invalid inquiry ID.');
+    if (req.user!.role !== 'admin') {
+      const artisanId = await artisanService.requireArtisanId(req.user!.id);
+      const inquiry = await db.orm.public.B2BInquiry.where({ id: inquiryId }).first();
+      if (!inquiry) throw new HttpError(404, 'Inquiry not found.');
+      if (inquiry.artisanId !== artisanId) throw new HttpError(403, 'Forbidden: you do not own this inquiry.');
+    }
+    const result = await marketplaceService.updateInquiryStatus(inquiryId, status);
     res.json(result);
   } catch (err) { next(err); }
 });
@@ -151,12 +168,15 @@ router.post('/marketplaces/:marketplace/disconnect', authenticate, async (req: R
 // Publish & status
 router.post('/products/:id/publish', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const productId = Number(req.params.id);
+    if (Number.isNaN(productId)) throw new HttpError(400, 'Invalid product ID.');
+    await assertProductOwner(req.user!.id, req.user!.role, productId);
     const rawMarketplaces = req.body.marketplaces || req.body.channels;
     if (!Array.isArray(rawMarketplaces) || !rawMarketplaces.length) {
       throw new HttpError(400, '"marketplaces" or "channels" must be a non-empty array of marketplace names.');
     }
     const result = await marketplaceService.publishToMarketplaces(
-      Number(req.params.id),
+      productId,
       rawMarketplaces.map((m: string) => m.toUpperCase()) as Marketplace[],
     );
     res.json(result);
@@ -165,7 +185,10 @@ router.post('/products/:id/publish', authenticate, async (req: Request, res: Res
 
 router.get('/products/:id/marketplaces', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const listings = await marketplaceService.getProductMarketplaceStatus(Number(req.params.id));
+    const productId = Number(req.params.id);
+    if (Number.isNaN(productId)) throw new HttpError(400, 'Invalid product ID.');
+    await assertProductOwner(req.user!.id, req.user!.role, productId);
+    const listings = await marketplaceService.getProductMarketplaceStatus(productId);
     res.json(listings);
   } catch (err) { next(err); }
 });
@@ -173,14 +196,20 @@ router.get('/products/:id/marketplaces', authenticate, async (req: Request, res:
 // Schema exports
 router.get('/exports/ondc/:productId', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const schema = await marketplaceService.exportOnDc(Number(req.params.productId));
+    const productId = Number(req.params.productId);
+    if (Number.isNaN(productId)) throw new HttpError(400, 'Invalid product ID.');
+    await assertProductOwner(req.user!.id, req.user!.role, productId);
+    const schema = await marketplaceService.exportOnDc(productId);
     res.json(schema);
   } catch (err) { next(err); }
 });
 
 router.get('/exports/gem/:productId', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const schema = await marketplaceService.exportGem(Number(req.params.productId));
+    const productId = Number(req.params.productId);
+    if (Number.isNaN(productId)) throw new HttpError(400, 'Invalid product ID.');
+    await assertProductOwner(req.user!.id, req.user!.role, productId);
+    const schema = await marketplaceService.exportGem(productId);
     res.json(schema);
   } catch (err) { next(err); }
 });

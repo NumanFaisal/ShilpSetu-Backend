@@ -31,9 +31,9 @@ export class ImageService {
   async createBatchWithFiles(
     userId: number,
     files: Express.Multer.File[],
-    options: { style?: string; productId?: number }
+    options: { style?: string; productId?: number; customPrompt?: string }
   ) {
-    const style = ALLOWED_STYLES.includes(options.style || '') ? options.style! : 'white_studio';
+    const style = ALLOWED_STYLES.includes(options.style || '') ? options.style! : 'smart_contextual';
 
     // Create the batch record
     const batch = await db.orm.public.ImageBatch.create({
@@ -73,6 +73,7 @@ export class ImageService {
           userId,
           originalKey: storageKey,
           style,
+          customPrompt: options.customPrompt,
           productId: options.productId,
         });
 
@@ -290,21 +291,7 @@ export class ImageService {
       isRetry: true,
     });
 
-    imageProcessingQueue.add(
-      `retry-${batchId}-${imageId}`,
-      jobData,
-      {
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-      }
-    ).catch(() => {});
-
-    // Guaranteed direct execution fallback
-    setImmediate(() => {
-      imagePipeline.processImage(jobData).catch((pipelineErr) => {
-        console.error(`[ImageService] Direct pipeline error for retry ${imageId}:`, pipelineErr?.message || pipelineErr);
-      });
-    });
+    await enqueueImageJob(jobData);
 
     return { imageId, status: 'QUEUED' };
   }
@@ -381,6 +368,7 @@ export class ImageService {
     userId: number;
     originalKey: string;
     style: string;
+    customPrompt?: string | undefined;
     productId?: number | undefined;
     isRetry?: boolean;
   }): ImageJobData {
@@ -391,6 +379,7 @@ export class ImageService {
       originalKey: data.originalKey,
       style: data.style,
     };
+    if (data.customPrompt) job.customPrompt = data.customPrompt;
     if (data.productId !== undefined) job.productId = data.productId;
     if (data.isRetry) job.isRetry = data.isRetry;
     return job;

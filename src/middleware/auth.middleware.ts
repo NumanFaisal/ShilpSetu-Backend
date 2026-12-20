@@ -30,7 +30,7 @@ export function authenticate(req: Request, res: Response, next: NextFunction): v
 
   try {
     const decoded = jwt.verify(token, env.JWT_SECRET) as unknown as AuthUser;
-    (req as any).user = decoded;
+    req.user = decoded;
     next();
   } catch (err: any) {
     if (err.name === 'TokenExpiredError') {
@@ -43,25 +43,29 @@ export function authenticate(req: Request, res: Response, next: NextFunction): v
 
 /**
  * Optional authentication middleware.
- * If valid Bearer token is provided, attaches decoded user.
- * Otherwise sets guest/artisan fallback (id: 1, role: 'artisan') so public / mobile direct uploads succeed.
+ * If a valid Bearer token is provided, attaches decoded user to req.user.
+ * Never assigns a hardcoded/default user id.
  */
 export function optionalAuthenticate(req: Request, _res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    (req as any).user = (req as any).user || { id: 1, role: 'artisan' };
-    return next();
+    next();
+    return;
   }
 
   const token = authHeader.split(' ')[1];
+  if (!token) {
+    next();
+    return;
+  }
+
   try {
     const decoded = jwt.verify(token, env.JWT_SECRET) as unknown as AuthUser;
-    (req as any).user = decoded;
-    next();
+    req.user = decoded;
   } catch {
-    (req as any).user = (req as any).user || { id: 1, role: 'artisan' };
-    next();
+    // Leave req.user undefined for invalid/expired optional tokens
   }
+  next();
 }
 

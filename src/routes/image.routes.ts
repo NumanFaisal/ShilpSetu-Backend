@@ -1,12 +1,12 @@
 import { Router } from 'express';
 import { imageController } from '../controllers/image.controller';
-import { optionalAuthenticate } from '../middleware/auth.middleware';
+import { authenticate } from '../middleware/auth.middleware';
 import { uploadImages } from '../middleware/upload.middleware';
 
 const router = Router();
 
-// Allow authenticated users or guest fallback
-router.use(optionalAuthenticate);
+// All image studio routes require a valid JWT
+router.use(authenticate);
 
 // ─── Direct Upload ───────────────────────────────
 // POST /api/image-batches/upload — multipart/form-data or JSON base64 with "images" (1–10 files)

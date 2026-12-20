@@ -23,9 +23,12 @@ export async function composeProfessionalStudioShot(
   const alignment = options.verticalAlignment || 'bottom_grounded';
 
   const origMeta = await sharp(productBuffer).metadata();
-  // If productBuffer is already an opaque full-bleed studio scene, keep it full-bleed
-  if (!origMeta.hasAlpha && origMeta.width && origMeta.height && origMeta.width >= 1500 && !options.backgroundBuffer) {
-    return sharp(productBuffer).resize(targetW, targetH, { fit: 'cover' }).toBuffer();
+  // If productBuffer is already an opaque full-bleed studio scene, keep it full-bleed (no white border)
+  if (!origMeta.hasAlpha && origMeta.width && origMeta.height && !options.backgroundBuffer) {
+    if (origMeta.width === targetW && origMeta.height === targetH) {
+      return productBuffer;
+    }
+    return sharp(productBuffer).resize(targetW, targetH, { fit: 'cover' }).png({ compressionLevel: 1 }).toBuffer();
   }
 
   // Allowed bounding box for the product within the canvas

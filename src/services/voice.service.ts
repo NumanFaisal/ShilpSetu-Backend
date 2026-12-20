@@ -96,7 +96,7 @@ export class VoiceService {
       return {
         ...transcriptionResult,
         extractedAttributes,
-        voiceInputId,
+        ...(voiceInputId !== undefined ? { voiceInputId } : {}),
       };
     } finally {
       // Clean up temporary disk file if a string path was passed

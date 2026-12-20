@@ -1,6 +1,14 @@
 import { z } from 'zod';
 
 export const STUDIO_STYLES = [
+  'smart_contextual',
+  'botanical_lifestyle',
+  'artisan_workshop',
+  'heritage_courtyard',
+  'luxury_showcase',
+  'clean_marketplace',
+  'pottery_terracotta',
+  'textile_handloom',
   'white_studio',
   'wooden_surface',
   'marble_surface',
@@ -16,7 +24,8 @@ export const createBatchSchema = z.object({
     .min(1, 'Minimum 1 image is required')
     .max(10, 'Maximum 10 images allowed per batch'),
   productId: z.coerce.number().int().optional(),
-  style: z.enum([...STUDIO_STYLES] as [string, ...string[]]).default('white_studio'),
+  style: z.enum([...STUDIO_STYLES] as [string, ...string[]]).default('smart_contextual'),
+  customPrompt: z.string().trim().max(400).optional(),
 });
 
 export type CreateBatchInput = z.infer<typeof createBatchSchema>;

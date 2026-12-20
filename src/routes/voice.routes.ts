@@ -1,13 +1,25 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
+import { authenticate } from '../middleware/auth.middleware';
 import { voiceService } from '../services/voice.service';
 
 const router = Router();
+
+const ALLOWED_AUDIO_EXT = /\.(m4a|mp3|wav|webm|ogg|flac|mp4|aac|3gp)$/i;
 
 // Configure multer memory storage for voice recordings (.m4a, .mp3, .wav, .webm, .ogg, etc.)
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }, // 25MB max voice note
+  fileFilter: (_req, file, cb) => {
+    const isAudioMime = (file.mimetype || '').startsWith('audio/') || file.mimetype === 'application/octet-stream' || file.mimetype === 'video/webm';
+    const isAudioExt = ALLOWED_AUDIO_EXT.test(file.originalname || '');
+    if (isAudioMime || isAudioExt) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Invalid audio file type "${file.mimetype}". Allowed: m4a, mp3, wav, webm, ogg, flac.`));
+    }
+  },
 });
 
 /**
@@ -17,7 +29,16 @@ const upload = multer({
  */
 router.post(
   ['/voice/process', '/process'],
-  upload.fields([{ name: 'audio', maxCount: 1 }, { name: 'file', maxCount: 1 }]),
+  authenticate,
+  (req: Request, res: Response, next: NextFunction) => {
+    upload.fields([{ name: 'audio', maxCount: 1 }, { name: 'file', maxCount: 1 }])(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      next();
+    });
+  },
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
@@ -57,9 +78,13 @@ router.post(
  * GET /api/voice/:productId
  * Fetch voice input history for a given product.
  */
-router.get('/voice/:productId', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/voice/:productId', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const productId = Number(req.params.productId);
+    if (Number.isNaN(productId)) {
+      res.status(400).json({ error: 'Invalid product ID' });
+      return;
+    }
     const inputs = await voiceService.getVoiceInputsForProduct(productId);
     res.json(inputs);
   } catch (err) {

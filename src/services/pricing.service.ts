@@ -141,12 +141,12 @@ Return JSON only, no prose, no markdown fences:
 // usually the real product name but still contains filler.
 export function cleanProductName(name?: string): string {
   if (!name) return '';
-  let core = String(name).split('|')[0].trim();
-  core = core
+  const firstSegment = (String(name).split('|')[0] ?? '').trim();
+  let core = firstSegment
     .replace(/\b(?:buy\s+online|for\s+(?:home\s+)?decor|for\s+(?:the\s+)?(?:home|office|bedroom|living\s+room|dining|kids|garden|patio|balcony)|without\s+\w+|not\s+included|set\s+of\s+\d+|pack\s+of\s+\d+|free\s+(?:delivery|shipping|shipping\s+above).*|best\s+(?:for|price|quality)|latest|trending|popular|combo\s+of\s+\d+)\b/gi, '')
     .replace(/[,.\s]+/g, ' ')
     .trim();
-  return core || String(name).split('|')[0].trim() || String(name).trim();
+  return core || firstSegment || String(name).trim();
 }
 
 // Detect mass-market e-commerce titles (keyword-stuffed, "|"-separated).
@@ -231,7 +231,9 @@ export function extractPrices(text: string): number[] {
   const found = new Set<number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    const n = Math.round(parseFloat(m[1].replace(/,/g, '')));
+    const rawNum = m[1];
+    if (!rawNum) continue;
+    const n = Math.round(parseFloat(rawNum.replace(/,/g, '')));
     const ctx = text.slice(Math.max(0, m.index - 40), m.index + m[0].length + 60);
     if (promoRe.test(ctx)) continue;
     if (Number.isFinite(n) && n > 0 && n < 100000) found.add(n);
@@ -280,7 +282,9 @@ export function median(arr: number[]): number {
   if (!arr.length) return 0;
   const s = [...arr].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
-  return s.length % 2 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
+  const hi = s[mid] ?? 0;
+  const lo = s[mid - 1] ?? hi;
+  return s.length % 2 ? hi : Math.round((lo + hi) / 2);
 }
 
 export function mean(arr: number[]): number {
@@ -317,11 +321,13 @@ export function aggregatePrices(allItems: PriceListingItem[]): AggregatedPriceSt
   // Per-marketplace breakdown
   const perMarketplace: Record<string, { prices: number[]; count: number }> = {};
   for (const item of filtered) {
-    if (!perMarketplace[item.marketplace]) {
-      perMarketplace[item.marketplace] = { prices: [], count: 0 };
+    let bucket = perMarketplace[item.marketplace];
+    if (!bucket) {
+      bucket = { prices: [], count: 0 };
+      perMarketplace[item.marketplace] = bucket;
     }
-    perMarketplace[item.marketplace].prices.push(item.price);
-    perMarketplace[item.marketplace].count++;
+    bucket.prices.push(item.price);
+    bucket.count++;
   }
 
   // Compute averages

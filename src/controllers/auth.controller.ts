@@ -56,7 +56,7 @@ export class AuthController {
   /** POST /api/auth/profile — setup or update artisan profile */
   async setupProfile(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const userId = (req as any).user?.id || req.body.userId;
+      const userId = req.user?.id;
       if (!userId) {
         res.status(401).json({ error: 'Authentication required' });
         return;

@@ -145,9 +145,7 @@ export class LLMService {
             });
 
             const text =
-              typeof response.text === 'function'
-                ? response.text()
-                : (response.text || response.candidates?.[0]?.content?.parts?.[0]?.text);
+              response.text || response.candidates?.[0]?.content?.parts?.[0]?.text;
 
             if (text) return text;
           } catch (mErr: any) {

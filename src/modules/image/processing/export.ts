@@ -32,31 +32,32 @@ export async function generateOutputFormats(
   options: { format?: 'jpeg' | 'webp'; quality?: number } = {}
 ): Promise<FormattedOutputs> {
   const format = options.format || 'jpeg';
-  const quality = options.quality || 85;
+  const quality = options.quality || 92;
 
-  // Process all formats concurrently with Promise.all for 3x speedup
+  // Process all formats concurrently with Promise.all for 3x speedup.
+  // Use fit: 'cover' so full-bleed studio scenes never get white letterbox bars.
   const [squareBuffer, portraitBuffer, landscapeBuffer] = await Promise.all([
     (format === 'webp'
-      ? sharp(masterImageBuffer).resize(1200, 1200, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).webp({ quality })
-      : sharp(masterImageBuffer).resize(1200, 1200, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).jpeg({ quality })
+      ? sharp(masterImageBuffer).resize(1500, 1500, { fit: 'cover', position: 'center' }).webp({ quality })
+      : sharp(masterImageBuffer).resize(1500, 1500, { fit: 'cover', position: 'center' }).jpeg({ quality, mozjpeg: true })
     ).toBuffer(),
 
     (format === 'webp'
-      ? sharp(masterImageBuffer).resize(1200, 1500, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).webp({ quality })
-      : sharp(masterImageBuffer).resize(1200, 1500, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).jpeg({ quality })
+      ? sharp(masterImageBuffer).resize(1200, 1500, { fit: 'cover', position: 'center' }).webp({ quality })
+      : sharp(masterImageBuffer).resize(1200, 1500, { fit: 'cover', position: 'center' }).jpeg({ quality, mozjpeg: true })
     ).toBuffer(),
 
     (format === 'webp'
-      ? sharp(masterImageBuffer).resize(1600, 900, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).webp({ quality })
-      : sharp(masterImageBuffer).resize(1600, 900, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).jpeg({ quality })
+      ? sharp(masterImageBuffer).resize(1600, 900, { fit: 'cover', position: 'center' }).webp({ quality })
+      : sharp(masterImageBuffer).resize(1600, 900, { fit: 'cover', position: 'center' }).jpeg({ quality, mozjpeg: true })
     ).toBuffer(),
   ]);
 
   return {
     square1x1: {
       buffer: squareBuffer,
-      width: 1200,
-      height: 1200,
+      width: 1500,
+      height: 1500,
       format,
     },
     portrait4x5: {

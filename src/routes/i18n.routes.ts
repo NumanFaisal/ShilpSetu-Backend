@@ -15,7 +15,8 @@ async function loadLocale(lang: string): Promise<Record<string, string>> {
 // GET /api/i18n/:lang — return the full locale for the given language
 router.get('/i18n/:lang', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const lang = req.params.lang.toLowerCase();
+    const rawLang = req.params['lang'];
+    const lang = (Array.isArray(rawLang) ? (rawLang[0] ?? '') : (rawLang ?? '')).toLowerCase();
     if (!(SUPPORTED_LANGS as readonly string[]).includes(lang)) {
       throw new HttpError(404, `Unsupported language: ${lang}`);
     }

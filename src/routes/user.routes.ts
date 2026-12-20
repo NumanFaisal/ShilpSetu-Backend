@@ -73,7 +73,17 @@ router.patch('/users/me', async (req: Request, res: Response, next: NextFunction
     }
 
     const updated = await db.orm.public.User.where({ id: userId }).first();
-    res.json({ message: 'Profile updated successfully.', user: updated });
+    const safeUser = updated
+      ? {
+          id: updated.id,
+          name: updated.name,
+          phone: updated.phone,
+          role: updated.role,
+          language: updated.language,
+          createdAt: updated.createdAt,
+        }
+      : null;
+    res.json({ message: 'Profile updated successfully.', user: safeUser });
   } catch (err) {
     next(err);
   }

@@ -1,91 +1,58 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { db } from '../prisma/db';
 import { HttpError } from '../lib/http-error';
+import { authenticate } from '../middleware/auth.middleware';
 
 const router = Router();
 
+function formatTimeline(requiredDate: unknown): string {
+  if (!requiredDate) return 'Within 30 days';
+  const raw = typeof requiredDate === 'string' || typeof requiredDate === 'number'
+    ? requiredDate
+    : String(requiredDate);
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? 'Within 30 days' : d.toLocaleDateString('en-IN');
+}
+
 // ─── GET /api/buyer/requests — list bulk buyer requests ──────────────────────
-router.get('/buyer/requests', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/buyer/requests', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const inquiries = await db.orm.public.B2BInquiry.all();
+    const [inquiries, products] = await Promise.all([
+      db.orm.public.B2BInquiry.all(),
+      db.orm.public.Product.all(),
+    ]);
+    const productById = new Map(products.map((p) => [p.id, p]));
 
-    const requests = await Promise.all(
-      inquiries.map(async (inq) => {
-        const product = await db.orm.public.Product.where({ id: inq.productId }).first();
-        const artisan = await db.orm.public.Artisan.where({ id: inq.artisanId }).first();
+    const requests = inquiries.map((inq) => {
+      const product = productById.get(inq.productId);
+      const targetPrice = inq.targetPrice ?? 0;
 
-        return {
-          id: inq.id,
-          buyerId: inq.buyerId,
-          buyerName: 'FabIndia Crafts Division',
-          buyerLocation: inq.deliveryLocation || 'New Delhi, DL',
-          buyerBadge: 'Verified Wholesale Buyer',
-          title: inq.message?.split('\n')[0]?.replace(/^\[.*?\]\s*/, '') || (product ? `Bulk Order: ${product.name}` : 'Bulk Craft Requirement'),
-          category: product?.category || 'Handicrafts',
-          quantity: inq.quantity,
-          targetPrice: inq.targetPrice ?? 850,
-          totalBudget: (inq.targetPrice ?? 850) * inq.quantity,
-          timeline: inq.requiredDate ? new Date(inq.requiredDate).toLocaleDateString('en-IN') : 'Within 30 days',
-          description: inq.message || 'Authentic handmade bulk requirements for wholesale distribution.',
-          requirements: [
-            'GI Tag certification preferred',
-            'Consistent batch coloring',
-            'Export quality standard packaging',
-          ],
-          artisanId: inq.artisanId,
-          productId: inq.productId,
-          status: inq.status,
-          createdAt: inq.createdAt,
-          bidsCount: 3,
-        };
-      })
-    );
-
-    // If no inquiries exist yet, return helpful demo list
-    if (requests.length === 0) {
-      return res.json([
-        {
-          id: 1,
-          buyerId: 1,
-          buyerName: 'FabIndia Crafts Division',
-          buyerLocation: 'New Delhi, DL',
-          buyerBadge: 'Verified Wholesale Buyer',
-          title: 'Blue Pottery Dinner Sets (300 sets)',
-          category: 'Pottery',
-          quantity: 300,
-          targetPrice: 1200,
-          totalBudget: 360000,
-          timeline: 'Within 45 days',
-          description: 'Looking for 300 handmade blue pottery 6-piece dinner sets with floral patterns for Diwali catalog.',
-          requirements: ['Food-safe lead-free glaze', 'Traditional cobalt blue motif', 'Individual gift packaging'],
-          artisanId: 1,
-          productId: 1,
-          status: 'PENDING',
-          createdAt: new Date().toISOString(),
-          bidsCount: 4,
-        },
-        {
-          id: 2,
-          buyerId: 2,
-          buyerName: 'Tribal Co-op Marketing',
-          buyerLocation: 'Bhopal, MP',
-          buyerBadge: 'Government Buyer',
-          title: 'Handloom Cotton Stoles (500 pcs)',
-          category: 'Textiles',
-          quantity: 500,
-          targetPrice: 650,
-          totalBudget: 325000,
-          timeline: 'Within 30 days',
-          description: 'Pure organic cotton stoles in natural vegetable dye for government handloom festival.',
-          requirements: ['100% natural organic cotton', 'Natural vegetable dyes only', 'Handloom certified mark'],
-          artisanId: 1,
-          productId: 2,
-          status: 'PENDING',
-          createdAt: new Date().toISOString(),
-          bidsCount: 2,
-        },
-      ]);
-    }
+      return {
+        id: inq.id,
+        buyerId: inq.buyerId,
+        buyerName: 'Verified Wholesale Buyer',
+        buyerLocation: inq.deliveryLocation || 'India',
+        buyerBadge: 'Verified Wholesale Buyer',
+        title:
+          inq.message?.split('\n')[0]?.replace(/^\[.*?\]\s*/, '') ||
+          (product ? `Bulk Order: ${product.name}` : 'Bulk Craft Requirement'),
+        category: product?.category || 'Handicrafts',
+        quantity: inq.quantity,
+        targetPrice,
+        totalBudget: targetPrice * inq.quantity,
+        timeline: formatTimeline(inq.requiredDate),
+        description: inq.message || '',
+        requirements: [
+          'GI Tag certification preferred',
+          'Consistent batch coloring',
+          'Export quality standard packaging',
+        ],
+        artisanId: inq.artisanId,
+        productId: inq.productId,
+        status: inq.status,
+        createdAt: String(inq.createdAt),
+      };
+    });
 
     res.json(requests);
   } catch (err) {
@@ -97,52 +64,32 @@ router.get('/buyer/requests', async (req: Request, res: Response, next: NextFunc
 router.get('/buyer/requests/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = Number(req.params.id);
-    const inq = await db.orm.public.B2BInquiry.where({ id }).first();
+    if (Number.isNaN(id)) throw new HttpError(400, 'Invalid request ID.');
 
-    if (!inq) {
-      return res.json({
-        id,
-        buyerId: 1,
-        buyerName: 'FabIndia Wholesale Division',
-        buyerLocation: 'New Delhi, DL',
-        buyerBadge: 'Verified Wholesale Buyer',
-        title: 'Blue Pottery Dinner Sets (300 sets)',
-        category: 'Pottery',
-        quantity: 300,
-        targetPrice: 1200,
-        totalBudget: 360000,
-        timeline: 'Within 45 days',
-        description: 'Looking for 300 handmade blue pottery 6-piece dinner sets with floral patterns for Diwali catalog.',
-        requirements: ['Food-safe lead-free glaze', 'Traditional cobalt blue motif', 'Individual gift packaging'],
-        artisanId: 1,
-        productId: 1,
-        status: 'PENDING',
-        createdAt: new Date().toISOString(),
-        bidsCount: 4,
-      });
-    }
+    const inq = await db.orm.public.B2BInquiry.where({ id }).first();
+    if (!inq) throw new HttpError(404, 'Buyer request not found.');
 
     const product = await db.orm.public.Product.where({ id: inq.productId }).first();
+    const targetPrice = inq.targetPrice ?? 0;
 
     res.json({
       id: inq.id,
       buyerId: inq.buyerId,
-      buyerName: 'FabIndia Crafts Division',
-      buyerLocation: inq.deliveryLocation || 'New Delhi, DL',
+      buyerName: 'Verified Wholesale Buyer',
+      buyerLocation: inq.deliveryLocation || 'India',
       buyerBadge: 'Verified Wholesale Buyer',
       title: inq.message?.split('\n')[0] || 'Bulk Requirement',
       category: product?.category || 'Handicrafts',
       quantity: inq.quantity,
-      targetPrice: inq.targetPrice ?? 850,
-      totalBudget: (inq.targetPrice ?? 850) * inq.quantity,
-      timeline: 'Within 30 days',
+      targetPrice,
+      totalBudget: targetPrice * inq.quantity,
+      timeline: formatTimeline(inq.requiredDate),
       description: inq.message || '',
       requirements: ['Consistent quality', 'Safe transit packaging'],
       artisanId: inq.artisanId,
       productId: inq.productId,
       status: inq.status,
-      createdAt: inq.createdAt,
-      bidsCount: 2,
+      createdAt: String(inq.createdAt),
     });
   } catch (err) {
     next(err);
@@ -150,36 +97,52 @@ router.get('/buyer/requests/:id', async (req: Request, res: Response, next: Next
 });
 
 // ─── POST /api/buyer/requests — post new bulk request ────────────────────────
-router.post('/buyer/requests', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/buyer/requests', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const buyerId = req.user!.id;
     const {
-      buyerId = 1,
       title,
-      category,
       quantity = 50,
       targetPrice = 1000,
       timeline,
       description,
       deliveryLocation,
+      productId,
+      artisanId,
     } = req.body;
 
-    // Pick first product and artisan or defaults
-    const product = await db.orm.public.Product.all().first();
-    const artisan = await db.orm.public.Artisan.all().first();
+    if (!title || typeof title !== 'string') {
+      throw new HttpError(400, 'title is required.');
+    }
+
+    const parsedQty = Number(quantity);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      throw new HttpError(400, 'quantity must be a positive number.');
+    }
+
+    const product = productId
+      ? await db.orm.public.Product.where({ id: Number(productId) }).first()
+      : await db.orm.public.Product.all().first();
+    const artisan = artisanId
+      ? await db.orm.public.Artisan.where({ id: Number(artisanId) }).first()
+      : await db.orm.public.Artisan.all().first();
+
+    if (!product || !artisan) {
+      throw new HttpError(400, 'A valid product and artisan are required to create a buyer request.');
+    }
 
     const inq = await db.orm.public.B2BInquiry.create({
-      buyerId: Number(buyerId),
-      artisanId: artisan?.id || 1,
-      productId: product?.id || 1,
-      quantity: Number(quantity),
+      buyerId,
+      artisanId: artisan.id,
+      productId: product.id,
+      quantity: parsedQty,
       targetPrice: targetPrice != null ? Number(targetPrice) : 1000,
       deliveryLocation: deliveryLocation || 'India',
-      message: `${title || 'Bulk Requirement'}\n${description || ''}\nTimeline: ${timeline || '30 days'}`,
+      message: `${title}\n${description || ''}\nTimeline: ${timeline || '30 days'}`,
       status: 'PENDING',
     });
 
     res.status(201).json({
-      id: inq.id,
       ...inq,
       title,
       message: 'Buyer bulk request posted successfully',
@@ -190,16 +153,38 @@ router.post('/buyer/requests', async (req: Request, res: Response, next: NextFun
 });
 
 // ─── POST /api/offers — artisan sends offer on buyer request ─────────────────
-router.post('/offers', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/offers', authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { requestId, artisanId = 1, pricePerUnit, deliveryDays, notes } = req.body;
+    const { requestId, pricePerUnit, deliveryDays, notes } = req.body;
+    const inquiryId = Number(requestId);
+    if (!requestId || Number.isNaN(inquiryId)) {
+      throw new HttpError(400, 'Valid requestId is required.');
+    }
+
+    const inquiry = await db.orm.public.B2BInquiry.where({ id: inquiryId }).first();
+    if (!inquiry) {
+      throw new HttpError(404, 'Buyer request not found.');
+    }
+
+    const price = Number(pricePerUnit);
+    const days = Number(deliveryDays);
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(days) || days <= 0) {
+      throw new HttpError(400, 'pricePerUnit and deliveryDays must be positive numbers.');
+    }
+
+    const offerLine = `[OFFER by user ${req.user!.id}: ₹${price}/unit, ${days} days${notes ? ` — ${String(notes).trim()}` : ''}]`;
+    const updatedMessage = [inquiry.message, offerLine].filter(Boolean).join('\n');
+
+    await db.orm.public.B2BInquiry.where({ id: inquiryId }).update({
+      message: updatedMessage,
+      targetPrice: price,
+    });
 
     res.status(201).json({
-      id: Date.now(),
-      requestId: Number(requestId),
-      artisanId: Number(artisanId),
-      pricePerUnit: Number(pricePerUnit),
-      deliveryDays: Number(deliveryDays),
+      requestId: inquiryId,
+      artisanUserId: req.user!.id,
+      pricePerUnit: price,
+      deliveryDays: days,
       notes: notes || '',
       status: 'PENDING',
       message: 'Offer submitted successfully to the buyer',

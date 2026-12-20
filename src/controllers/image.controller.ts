@@ -45,11 +45,15 @@ export class ImageController {
         return;
       }
 
-      const style = typeof req.body?.style === 'string' ? req.body.style : 'white_studio';
+      const style = typeof req.body?.style === 'string' ? req.body.style : 'smart_contextual';
+      const customPrompt = typeof req.body?.customPrompt === 'string' && req.body.customPrompt.trim()
+        ? req.body.customPrompt.trim().slice(0, 400)
+        : undefined;
       const productId = req.body?.productId ? Number(req.body.productId) : undefined;
 
       const result = await imageService.createBatchWithFiles(userId, files, {
         style,
+        ...(customPrompt !== undefined ? { customPrompt } : {}),
         ...(productId !== undefined ? { productId } : {}),
       });
 

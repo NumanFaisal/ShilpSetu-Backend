@@ -19,20 +19,40 @@ import buyerRequestRoutes from './routes/buyer-request.routes';
 import artisanRoutes from './routes/artisan.routes';
 import userRoutes from './routes/user.routes';
 
+import { env } from './config/env';
+
 const app = express();
 
 // ─── Global Middleware ────────────────────────────
 app.use(helmet({ crossOriginResourcePolicy: false }));
+
+const allowedOrigins = new Set<string>(
+  [
+    env.FRONTEND_URL,
+    ...(env.ALLOWED_ORIGINS ? env.ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean) : []),
+    ...(env.NODE_ENV !== 'production'
+      ? ['http://localhost:3000', 'http://localhost:8081', 'http://127.0.0.1:3000', 'http://127.0.0.1:8081']
+      : []),
+  ].filter(Boolean)
+);
+
 app.use(
   cors({
-    origin: true, // Dynamically allow request origin (Expo Web localhost:8081, mobile apps, emulators)
+    origin(origin, callback) {
+      // Allow non-browser / native mobile requests with no Origin header
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.has(origin) || env.NODE_ENV !== 'production') {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS origin not allowed: ${origin}`));
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With'],
   })
 );
 app.use(morgan('dev'));
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // ─── Routes ──────────────────────────────────────
@@ -84,7 +104,7 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   }
 
   if (err.type === 'entity.too.large') {
-    res.status(413).json({ error: 'File too large. Max size: 10MB per image.' });
+    res.status(413).json({ error: 'Payload too large. Max size: 15MB.' });
     return;
   }
 

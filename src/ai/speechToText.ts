@@ -276,9 +276,7 @@ Return ONLY JSON with no markdown formatting:
           });
 
           const responseText =
-            typeof response.text === 'function'
-              ? response.text()
-              : (response.text || response.candidates?.[0]?.content?.parts?.[0]?.text || '');
+            response.text || response.candidates?.[0]?.content?.parts?.[0]?.text || '';
 
           const cleaned = responseText.replace(/```json\s*/gi, '').replace(/```\s*/gi, '').trim();
           const match = cleaned.match(/\{[\s\S]*\}/);

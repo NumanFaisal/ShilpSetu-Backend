@@ -11,7 +11,7 @@ export function createRedisConnection(): Redis {
     return new Redis(env.REDIS_URL, {
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
-      ...(isTls ? { tls: { rejectUnauthorized: false } } : {}),
+      ...(isTls ? { tls: { rejectUnauthorized: true } } : {}),
       retryStrategy: (times) => Math.min(times * 200, 5000),
       reconnectOnError: (err) => {
         const targetErrors = ['READONLY', 'ECONNRESET', 'ETIMEDOUT'];
@@ -20,7 +20,7 @@ export function createRedisConnection(): Redis {
     });
   }
 
-  if (process.env.NODE_ENV === 'production') {
+  if (env.NODE_ENV === 'production') {
     console.warn(
       '⚠️ [Redis] REDIS_URL is not set in production! Falling back to REDIS_HOST: ' +
         env.REDIS_HOST +

@@ -28,16 +28,16 @@ export async function removeBackground(
   try {
     console.log('[Segmentation] Calling Poof.bg AI for product background removal...');
 
-    // Resize to max 1024px preserving craft detail while achieving instant network upload (<150KB)
+    // Resize to max 1600px WebP (q90) to preserve crisp craft detail while staying compact on the wire
     const uploadBuffer = await sharp(imageBuffer)
-      .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 85 })
+      .resize(1600, 1600, { fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 90 })
       .toBuffer();
 
     const formData = new FormData();
     formData.append('image_file', uploadBuffer, {
-      filename: 'product.jpg',
-      contentType: 'image/jpeg',
+      filename: 'product.webp',
+      contentType: 'image/webp',
     });
     formData.append('size', 'auto');
     formData.append('type', 'product');
@@ -48,7 +48,7 @@ export async function removeBackground(
         'x-api-key': apiKey,
       },
       responseType: 'arraybuffer',
-      timeout: 10000,
+      timeout: 6000,
     });
 
     if (response.status === 200 && response.data && response.data.length > 1000) {

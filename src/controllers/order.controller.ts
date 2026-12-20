@@ -14,12 +14,18 @@ export class OrderController {
     try {
       const buyerId = (req as any).user.id;
       const { productId, quantity, deliveryAddress, notes } = req.body;
-      const order = await orderService.createForBuyer(buyerId, {
+      const orderPayload: {
+        productId: number;
+        quantity: number;
+        deliveryAddress?: string;
+        notes?: string;
+      } = {
         productId: Number(productId),
         quantity: Number(quantity),
-        deliveryAddress: typeof deliveryAddress === 'string' ? deliveryAddress : undefined,
-        notes: typeof notes === 'string' ? notes : undefined,
-      });
+      };
+      if (typeof deliveryAddress === 'string') orderPayload.deliveryAddress = deliveryAddress;
+      if (typeof notes === 'string') orderPayload.notes = notes;
+      const order = await orderService.createForBuyer(buyerId, orderPayload);
       res.status(201).json({ message: 'Order placed successfully.', order });
     } catch (err) {
       next(err);

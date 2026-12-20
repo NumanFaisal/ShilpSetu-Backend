@@ -292,7 +292,9 @@ class CatalogService {
 
     // Resolve product image to Base64 data URL
     let imageSrc = '';
-    const imgKey = product.images?.[0]?.outputSquareKey || product.images?.[0]?.studioKey || product.images?.[0]?.cleanedKey;
+    const firstImg = product.images?.[0];
+    const rawKey = firstImg?.outputSquareKey || firstImg?.studioKey || firstImg?.cleanedKey;
+    const imgKey = typeof rawKey === 'string' ? rawKey : '';
     if (imgKey) {
       try {
         const url = await r2.getAccessUrl(imgKey, 3600);
