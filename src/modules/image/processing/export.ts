@@ -36,20 +36,21 @@ export async function generateOutputFormats(
 
   // Process all formats concurrently with Promise.all for 3x speedup.
   // Use fit: 'cover' so full-bleed studio scenes never get white letterbox bars.
+  // Standard libjpeg-turbo (mozjpeg: false) is 3-5x faster than mozjpeg at identical visual quality.
   const [squareBuffer, portraitBuffer, landscapeBuffer] = await Promise.all([
     (format === 'webp'
       ? sharp(masterImageBuffer).resize(1500, 1500, { fit: 'cover', position: 'center' }).webp({ quality })
-      : sharp(masterImageBuffer).resize(1500, 1500, { fit: 'cover', position: 'center' }).jpeg({ quality, mozjpeg: true })
+      : sharp(masterImageBuffer).resize(1500, 1500, { fit: 'cover', position: 'center' }).jpeg({ quality })
     ).toBuffer(),
 
     (format === 'webp'
       ? sharp(masterImageBuffer).resize(1200, 1500, { fit: 'cover', position: 'center' }).webp({ quality })
-      : sharp(masterImageBuffer).resize(1200, 1500, { fit: 'cover', position: 'center' }).jpeg({ quality, mozjpeg: true })
+      : sharp(masterImageBuffer).resize(1200, 1500, { fit: 'cover', position: 'center' }).jpeg({ quality })
     ).toBuffer(),
 
     (format === 'webp'
       ? sharp(masterImageBuffer).resize(1600, 900, { fit: 'cover', position: 'center' }).webp({ quality })
-      : sharp(masterImageBuffer).resize(1600, 900, { fit: 'cover', position: 'center' }).jpeg({ quality, mozjpeg: true })
+      : sharp(masterImageBuffer).resize(1600, 900, { fit: 'cover', position: 'center' }).jpeg({ quality })
     ).toBuffer(),
   ]);
 

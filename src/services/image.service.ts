@@ -3,6 +3,7 @@ import { r2 } from '../lib/r2';
 import { db } from '../prisma/db';
 import { enqueueImageJob } from '../jobs/queues';
 import type { ImageJobData } from '../jobs/queues';
+import { primeOriginalBufferCache } from '../jobs/pipeline';
 import type { CreateBatchInput } from '../modules/image/image.types';
 
 const ALLOWED_STYLES = [
@@ -52,8 +53,9 @@ export class ImageService {
         const ext = this.getExtension(file.mimetype);
         const storageKey = `shilpsetu/users/${userId}/batches/${batch.id}/originals/${imageId}.${ext}`;
 
-        // Upload original to R2
+        // Upload original to R2 (and prime in-memory cache so worker skips re-download)
         await r2.uploadObject(storageKey, file.buffer, file.mimetype);
+        primeOriginalBufferCache(storageKey, file.buffer);
 
         // Create ProductImage record
         await db.orm.public.ProductImage.create({

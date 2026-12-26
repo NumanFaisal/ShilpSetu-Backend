@@ -262,8 +262,8 @@ export async function blendProductWithEnvironment(
   const shHex = `rgb(${shR},${shG},${shB})`;
 
   // Layer A: Tight contact occlusion directly under the REAL bottom edge
-  const coW = Math.round(realBaseWidth * 1.10);
-  const coH = Math.max(18, Math.round(pH * 0.036));
+  const coW = Math.min(canvasWidth, Math.max(16, Math.round(realBaseWidth * 1.10)));
+  const coH = Math.min(canvasHeight, Math.max(18, Math.round(pH * 0.036)));
   const coSvg = `<svg width="${coW}" height="${coH}" xmlns="http://www.w3.org/2000/svg">
     <defs><radialGradient id="co" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="${shHex}" stop-opacity="0.72"/>
@@ -272,11 +272,11 @@ export async function blendProductWithEnvironment(
     </radialGradient></defs>
     <ellipse cx="${coW / 2}" cy="${coH / 2}" rx="${coW * 0.48}" ry="${coH * 0.44}" fill="url(#co)"/>
   </svg>`;
-  const coBuffer = await sharp(Buffer.from(coSvg)).blur(4).png().toBuffer();
+  const coBuffer = await sharp(Buffer.from(coSvg)).blur(4).png({ compressionLevel: 1 }).toBuffer();
 
   // Layer B: Directional cast shadow extending down-right from upper-left key light
-  const castW = Math.round(realBaseWidth * 1.95);
-  const castH = Math.max(36, Math.round(pH * 0.11));
+  const castW = Math.min(canvasWidth, Math.max(32, Math.round(realBaseWidth * 1.85)));
+  const castH = Math.min(canvasHeight, Math.max(36, Math.round(pH * 0.11)));
   const castSvg = `<svg width="${castW}" height="${castH}" xmlns="http://www.w3.org/2000/svg">
     <defs><radialGradient id="cs" cx="34%" cy="38%" r="58%">
       <stop offset="0%" stop-color="${shHex}" stop-opacity="0.36"/>
@@ -286,11 +286,11 @@ export async function blendProductWithEnvironment(
     </radialGradient></defs>
     <ellipse cx="${castW * 0.50}" cy="${castH * 0.50}" rx="${castW * 0.48}" ry="${castH * 0.42}" fill="url(#cs)"/>
   </svg>`;
-  const castBuffer = await sharp(Buffer.from(castSvg)).blur(16).png().toBuffer();
+  const castBuffer = await sharp(Buffer.from(castSvg)).blur(14).png({ compressionLevel: 1 }).toBuffer();
 
   // Layer C: Wide soft ambient occlusion pool
-  const poolW = Math.round(realBaseWidth * 1.55);
-  const poolH = Math.max(30, Math.round(pH * 0.085));
+  const poolW = Math.min(canvasWidth, Math.max(24, Math.round(realBaseWidth * 1.50)));
+  const poolH = Math.min(canvasHeight, Math.max(30, Math.round(pH * 0.085)));
   const poolSvg = `<svg width="${poolW}" height="${poolH}" xmlns="http://www.w3.org/2000/svg">
     <defs><radialGradient id="pl" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="${shHex}" stop-opacity="0.28"/>
@@ -299,25 +299,28 @@ export async function blendProductWithEnvironment(
     </radialGradient></defs>
     <ellipse cx="${poolW / 2}" cy="${poolH / 2}" rx="${poolW * 0.48}" ry="${poolH * 0.44}" fill="url(#pl)"/>
   </svg>`;
-  const poolBuffer = await sharp(Buffer.from(poolSvg)).blur(12).png().toBuffer();
+  const poolBuffer = await sharp(Buffer.from(poolSvg)).blur(10).png({ compressionLevel: 1 }).toBuffer();
+
+  const clampLeft = (l: number, w: number) => Math.max(0, Math.min(canvasWidth - w, Math.round(l)));
+  const clampTop = (t: number, h: number) => Math.max(0, Math.min(canvasHeight - h, Math.round(t)));
 
   const layers: OverlayOptions[] = [
     {
       input: castBuffer,
-      left: Math.max(0, Math.round(realBaseCenterX - castW * 0.24)),
-      top: Math.max(0, Math.round(realBaseY - castH * 0.34)),
+      left: clampLeft(realBaseCenterX - castW * 0.24, castW),
+      top: clampTop(realBaseY - castH * 0.34, castH),
       blend: 'multiply',
     },
     {
       input: poolBuffer,
-      left: Math.max(0, Math.round(realBaseCenterX - poolW / 2)),
-      top: Math.max(0, Math.round(realBaseY - poolH * 0.45)),
+      left: clampLeft(realBaseCenterX - poolW / 2, poolW),
+      top: clampTop(realBaseY - poolH * 0.45, poolH),
       blend: 'multiply',
     },
     {
       input: coBuffer,
-      left: Math.max(0, Math.round(realBaseCenterX - coW / 2)),
-      top: Math.max(0, Math.round(realBaseY - coH * 0.56)),
+      left: clampLeft(realBaseCenterX - coW / 2, coW),
+      top: clampTop(realBaseY - coH * 0.56, coH),
       blend: 'multiply',
     },
   ];
@@ -372,6 +375,6 @@ export async function blendProductWithEnvironment(
     .composite(layers)
     .flatten({ background: surfaceColor })
     .removeAlpha()
-    .jpeg({ quality: 95, mozjpeg: true })
+    .jpeg({ quality: 95 })
     .toBuffer();
 }

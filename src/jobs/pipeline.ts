@@ -43,6 +43,14 @@ export const STEP_PROGRESS: Record<PipelineStep, number> = {
 
 const batchAnalysisLocks = new Map<string, Promise<ProductSpecification>>();
 
+// Short-lived in-memory cache so direct uploads don't immediately re-download from R2
+const originalBufferCache = new Map<string, Buffer>();
+export function primeOriginalBufferCache(originalKey: string, buffer: Buffer): void {
+  originalBufferCache.set(originalKey, buffer);
+  // Auto-evict after 60s to prevent memory leaks if a job is never picked up
+  setTimeout(() => originalBufferCache.delete(originalKey), 60_000).unref();
+}
+
 export class ImagePipeline {
   /**
    * Main pipeline executor for a single product image job.
@@ -61,23 +69,25 @@ export class ImagePipeline {
         })
       );
 
-      // Download original from R2
-      const originalBuffer = await r2.downloadObject(originalKey);
+      // Use primed in-memory buffer for direct uploads (0ms) or fall back to R2 download
+      const cachedOriginal = originalBufferCache.get(originalKey);
+      if (cachedOriginal) originalBufferCache.delete(originalKey);
+      const originalBuffer = cachedOriginal ?? (await r2.downloadObject(originalKey));
       if (!originalBuffer) {
         throw new Error(`Original image not found at ${originalKey}`);
       }
 
       // STAGE 1: VALIDATION (5%)
-      await this.updateImageState(imageId, 'PROCESSING', 'VALIDATION', STEP_PROGRESS.VALIDATION);
+      this.updateImageState(imageId, 'PROCESSING', 'VALIDATION', STEP_PROGRESS.VALIDATION).catch(() => {});
       const validation = await validateImageBuffer(originalBuffer);
       if (!validation.isValid) {
         throw new Error(`Image validation failed: ${validation.error}`);
       }
 
-      await this.saveImageVersion(imageId, 'ORIGINAL', originalKey, validation.width, validation.height, validation.format);
+      this.saveImageVersion(imageId, 'ORIGINAL', originalKey, validation.width, validation.height, validation.format).catch(() => {});
 
       // STAGE 2 & 4: PRODUCT ANALYSIS + BACKGROUND REMOVAL (Parallelized for maximum speed)
-      await this.updateImageState(imageId, 'PROCESSING', 'ANALYSIS', STEP_PROGRESS.ANALYSIS);
+      this.updateImageState(imageId, 'PROCESSING', 'ANALYSIS', STEP_PROGRESS.ANALYSIS).catch(() => {});
       const boundingBox = {
         x: Math.round(validation.width * 0.05),
         y: Math.round(validation.height * 0.05),
@@ -91,14 +101,11 @@ export class ImagePipeline {
         (async (): Promise<ProductSpecification> => {
           const existingPromise = batchAnalysisLocks.get(batchId);
           if (existingPromise && !jobData.isRetry) return await existingPromise;
-          const batchImages = await db.orm.public.ProductImage.where({ batchId }).all();
-          const existingAnalysis = batchImages.find((img) => img.analysis)?.analysis;
-          if (existingAnalysis && !jobData.isRetry) return JSON.parse(existingAnalysis);
 
           const analysisPromise = Promise.race([
             aiService.analyzeProduct([originalBuffer], { batchId, imageId }),
             new Promise<ProductSpecification>((resolve) =>
-              setTimeout(() => resolve(aiService.createFallbackProvider().analyzeProduct([originalBuffer])), 4000)
+              setTimeout(() => resolve(aiService.createFallbackProvider().analyzeProduct([originalBuffer])), 3500)
             ),
           ]).catch(() => aiService.createFallbackProvider().analyzeProduct([originalBuffer]));
 
@@ -108,33 +115,31 @@ export class ImagePipeline {
         removeBackground(originalBuffer, boundingBox),
       ]);
 
-      await db.orm.public.ProductImage.where({ id: imageId }).update({
-        analysis: JSON.stringify(productSpec),
-        boundingBox: JSON.stringify(boundingBox),
-      });
-
       const cutoutBuffer = segResult.cutoutBuffer;
       const cutoutKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/cutout.png`;
       const maskKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/mask.png`;
 
-      // Upload cutout and mask asynchronously in background without blocking pipeline
+      // Persist cutout/mask derivatives & intermediate metadata asynchronously without blocking
       r2.uploadObject(cutoutKey, cutoutBuffer, 'image/png').catch(() => {});
       r2.uploadObject(maskKey, segResult.maskBuffer, 'image/png').catch(() => {});
       this.saveImageVersion(imageId, 'CUTOUT', cutoutKey, undefined, undefined, 'png').catch(() => {});
-
-      await db.orm.public.ProductImage.where({ id: imageId }).update({ cutoutKey });
+      db.orm.public.ProductImage.where({ id: imageId })
+        .update({
+          analysis: JSON.stringify(productSpec),
+          boundingBox: JSON.stringify(boundingBox),
+          cutoutKey,
+        })
+        .catch(() => {});
 
       // STAGE 5: PRODUCT CLEANUP (40%)
-      await this.updateImageState(imageId, 'PROCESSING', 'CLEANUP', STEP_PROGRESS.CLEANUP);
+      this.updateImageState(imageId, 'PROCESSING', 'CLEANUP', STEP_PROGRESS.CLEANUP).catch(() => {});
       const cleanedBuffer = await cleanupCutout(cutoutBuffer, { sharpen: true, trimMargin: 20 });
       const cleanedKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/cleaned.png`;
       r2.uploadObject(cleanedKey, cleanedBuffer, 'image/png').catch(() => {});
       this.saveImageVersion(imageId, 'CLEANED', cleanedKey, undefined, undefined, 'png').catch(() => {});
 
-      await db.orm.public.ProductImage.where({ id: imageId }).update({ cleanedKey });
-
       // STAGE 6: STUDIO RECONSTRUCTION (60%) — includes material-aware enhancement + contact shadow + lighting
-      await this.updateImageState(imageId, 'PROCESSING', 'STUDIO_RECONSTRUCTION', STEP_PROGRESS.STUDIO_RECONSTRUCTION);
+      this.updateImageState(imageId, 'PROCESSING', 'STUDIO_RECONSTRUCTION', STEP_PROGRESS.STUDIO_RECONSTRUCTION).catch(() => {});
       const studioResult = await reconstructStudioEnvironment(
         cleanedBuffer,
         productSpec,
@@ -145,18 +150,11 @@ export class ImagePipeline {
 
       // Upload studio derivative in background with error logging (no silent swallow)
       const studioKey = `shilpsetu/users/${userId}/batches/${batchId}/derivatives/${imageId}/studio.png`;
-      r2.uploadObject(studioKey, studioBuffer, 'image/png')
-        .then(() => this.saveImageVersion(imageId, 'STUDIO', studioKey, 1500, 1500, 'png'))
+      r2.uploadObject(studioKey, studioBuffer, 'image/jpeg')
+        .then(() => this.saveImageVersion(imageId, 'STUDIO', studioKey, 1500, 1500, 'jpeg'))
         .catch((err) => console.warn(`[Pipeline] Background upload failed for ${studioKey}:`, err?.message || err));
 
-      // Keep DB key accurate — studioBuffer already has material enhancement & dual-layer contact shadow applied
-      await db.orm.public.ProductImage.where({ id: imageId }).update({
-        studioKey,
-        validationScore: 0.98,
-      });
-
       // STAGE 9: PROFESSIONAL COMPOSITION (90%) — fast no-op for opaque full-bleed studio scenes
-      await this.updateImageState(imageId, 'PROCESSING', 'COMPOSITION', STEP_PROGRESS.COMPOSITION);
       const compositionBuffer = await composeProfessionalStudioShot(studioBuffer, {
         targetWidth: 1500,
         targetHeight: 1500,
@@ -164,7 +162,6 @@ export class ImagePipeline {
       });
 
       // STAGE 10: OUTPUT GENERATION & MULTI-FORMAT EXPORTS (95% -> 100%)
-      await this.updateImageState(imageId, 'PROCESSING', 'EXPORT', STEP_PROGRESS.EXPORT);
       const formatted = await generateOutputFormats(compositionBuffer, { format: 'jpeg', quality: 92 });
 
       const outputSquareKey = `shilpsetu/users/${userId}/batches/${batchId}/${imageId}/final/1x1.jpg`;
@@ -186,8 +183,11 @@ export class ImagePipeline {
         this.saveImageVersion(imageId, 'FINAL_16X9', outputLandscapeKey, 1600, 900, 'jpeg'),
       ]).catch((err) => console.warn(`[Pipeline] ImageVersion save failed:`, err?.message || err));
 
-      // Update image status to COMPLETED immediately
+      // Update image status to COMPLETED with all final keys in ONE atomic DB write
       await db.orm.public.ProductImage.where({ id: imageId }).update({
+        cleanedKey,
+        studioKey,
+        validationScore: 0.98,
         outputSquareKey,
         outputPortraitKey,
         outputLandscapeKey,

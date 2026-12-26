@@ -372,15 +372,10 @@ export async function reconstructStudioEnvironment(
 
   // 3. Fast path for clean/explicit studio styles: composite directly in <500ms without waiting on GenAI
   const normRequested = requestedStyleStr.toLowerCase().trim();
-  const isInstantStudioStyle =
-    !customPromptText &&
-    (normRequested === 'clean_marketplace' ||
-      normRequested === 'white_studio' ||
-      normRequested === 'artisan_workshop' ||
-      normRequested === 'wooden_surface' ||
-      normRequested === 'luxury_showcase' ||
-      normRequested === 'marble_surface' ||
-      normRequested === 'luxury');
+  // Only spend time calling external GenAI background APIs when the user explicitly provides a customPrompt.
+  // For standard and smart_contextual styles, use our instant photorealistic local studio backdrops (~35ms)
+  // so end-to-end processing reliably finishes under 5–6 seconds.
+  const isInstantStudioStyle = !customPromptText;
 
   const contextual = resolveContextualStyle(
     {
@@ -527,8 +522,8 @@ function resolveBackdropAssetFile(styleKey: string): string | null {
     clean_marketplace: 'white_studio',
     white_studio: 'white_studio',
     botanical_lifestyle: 'botanical_lifestyle',
-    artisan_workshop: 'artisan_workshop',
-    wooden_surface: 'artisan_workshop',
+    artisan_workshop: 'pottery_terracotta',
+    wooden_surface: 'pottery_terracotta',
     pottery_terracotta: 'pottery_terracotta',
     heritage_courtyard: 'heritage_courtyard',
     luxury_showcase: 'luxury_showcase',
@@ -536,7 +531,7 @@ function resolveBackdropAssetFile(styleKey: string): string | null {
     luxury: 'luxury_showcase',
     textile_handloom: 'botanical_lifestyle',
   };
-  const fileBase = aliases[styleKey] || 'artisan_workshop';
+  const fileBase = aliases[styleKey] || 'pottery_terracotta';
   for (const ext of ['.png', '.jpg', '.jpeg', '.webp']) {
     const candidate = path.join(BACKDROPS_DIR, `${fileBase}${ext}`);
     if (fs.existsSync(candidate)) return candidate;

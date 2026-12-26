@@ -137,10 +137,10 @@ export async function seeObjectAndGenerateBackgroundPrompt(
     console.log('[Vision AI] OpenAI key not set, proceeding to Gemini...');
   }
 
-  // ─── 2. SECOND: Gemini API (active fast Flash models only) ───
+  // ─── 2. SECOND: Gemini API (active fast Flash-Lite models only) ───
   const gemini = getGeminiClient();
   if (gemini) {
-    const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    const geminiModels = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite'];
     for (const model of geminiModels) {
       try {
         console.log(`[Vision AI] Step 2: Trying Gemini Vision (${model})...`);

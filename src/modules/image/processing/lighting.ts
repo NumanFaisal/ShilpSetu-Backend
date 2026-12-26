@@ -110,7 +110,7 @@ export async function enhanceCraftCutout(
     img = img.linear(a, b);
   }
 
-  return img.png().toBuffer();
+  return img.png({ compressionLevel: 1 }).toBuffer();
 }
 
 /**
